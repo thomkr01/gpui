@@ -12,6 +12,7 @@ mod frame_scheduler;
 mod graphics;
 mod keyboard;
 mod platform;
+mod released_graphics;
 mod system_notifications;
 mod system_settings;
 mod util;

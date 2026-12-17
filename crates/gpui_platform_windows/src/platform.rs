@@ -36,6 +36,7 @@ use windows::{
 };
 
 use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
+use crate::released_graphics::{DeviceMonitor, SharedDeviceMonitor};
 use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
@@ -63,8 +64,6 @@ pub struct WindowsPlatform {
     raw_window_handles: Arc<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
-    /// Wakes and stops the current `VSyncProvider` thread, which runs while windowed.
-    frame_scheduler: RefCell<Option<Arc<FrameScheduler>>>,
     cloak_watcher: RefCell<Option<CloakWatcher>>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
@@ -77,7 +76,6 @@ pub struct WindowsPlatform {
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
-    disable_direct_composition: bool,
     windows_build_number: u32,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
@@ -85,7 +83,7 @@ pub struct WindowsPlatform {
 }
 
 pub(crate) struct WindowsPlatformInner {
-    state: WindowsPlatformState,
+    pub(crate) state: WindowsPlatformState,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
@@ -104,7 +102,14 @@ pub(crate) struct WindowsPlatformState {
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    graphics: RefCell<Option<GraphicsSession>>,
+    pub(crate) graphics: RefCell<Option<GraphicsSession>>,
+    /// Windowed, but without `graphics` because no window is shown.
+    pub(crate) graphics_released: Cell<bool>,
+    /// Shared with the current `VSyncProvider` thread. `None` while headless.
+    pub(crate) device_monitor: RefCell<Option<SharedDeviceMonitor>>,
+    /// `None` while headless.
+    frame_scheduler: RefCell<Option<Arc<FrameScheduler>>>,
+    disable_direct_composition: bool,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -136,6 +141,11 @@ impl WindowsPlatformState {
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
+            graphics_released: Cell::new(false),
+            device_monitor: RefCell::new(None),
+            frame_scheduler: RefCell::new(None),
+            disable_direct_composition: std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
+                .is_ok_and(|value| value == "true" || value == "1"),
             low_power_mode_enabled: Cell::new(false),
             menus: RefCell::new(Vec::new()),
         }
@@ -258,8 +268,6 @@ impl WindowsPlatform {
             .context("CreateWindowExW did not run correctly")?;
         let handle = result?;
 
-        let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
-            .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
         let system_notifications = SystemNotificationState::new(&foreground_executor);
@@ -283,7 +291,6 @@ impl WindowsPlatform {
             handle,
             raw_window_handles,
             initial_windowing: RefCell::new(None),
-            frame_scheduler: RefCell::new(None),
             cloak_watcher: RefCell::new(None),
             headless,
             icon,
@@ -292,7 +299,6 @@ impl WindowsPlatform {
             text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
-            disable_direct_composition,
             windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
             drop_target_helper,
@@ -340,6 +346,8 @@ impl WindowsPlatform {
             graphics,
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
             frame_scheduler: self
+                .inner
+                .state
                 .frame_scheduler
                 .borrow()
                 .clone()
@@ -409,7 +417,7 @@ impl WindowsPlatform {
     }
 
     fn is_windowed(&self) -> bool {
-        self.inner.state.graphics.borrow().is_some()
+        self.inner.state.frame_scheduler.borrow().is_some()
     }
 
     /// Connects in the initial windowing mode, before the app finishes launching.
@@ -436,41 +444,26 @@ impl WindowsPlatform {
     }
 
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
-        let platform_window: SafeHwnd = self.handle.into();
-        let validation_number = WPARAM(self.inner.validation_number);
         let scheduler = Arc::new(FrameScheduler::new()?);
-        let device_monitor = graphics.device_monitor(scheduler.event(), move |recovered| {
-            // The UI thread must finish installing this borrowed snapshot before the
-            // monitor resumes. Posting the pointer instead would outlive the borrow.
-            unsafe {
-                SendMessageW(
-                    platform_window.as_raw(),
-                    WM_GPUI_GPU_DEVICE_LOST,
-                    Some(validation_number),
-                    Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            unsafe {
-                SendMessageW(
-                    platform_window.as_raw(),
-                    WM_GPUI_FORCE_UPDATE_WINDOW,
-                    Some(validation_number),
-                    None,
-                );
-            }
-        });
-        *self.inner.state.graphics.borrow_mut() = Some(graphics);
+        let device_monitor = SharedDeviceMonitor::default();
+        let state = &self.inner.state;
+        *state.frame_scheduler.borrow_mut() = Some(scheduler.clone());
+        *state.device_monitor.borrow_mut() = Some(device_monitor.clone());
+        if let Err(error) = self.inner.create_graphics() {
+            self.detach_gpu();
+            return Err(error);
+        }
         *self.cloak_watcher.borrow_mut() = CloakWatcher::new(&scheduler).log_err();
-        *self.frame_scheduler.borrow_mut() = Some(scheduler.clone());
         self.begin_vsync_thread(scheduler, device_monitor);
+        self.inner.release_graphics_later();
         Ok(())
     }
 
     /// Stops vsync and releases the graphics session. No window may be open.
     fn detach_gpu(&self) {
         self.stop_vsync_thread();
+        self.inner.cancel_graphics_release();
+        self.inner.state.graphics_released.set(false);
         self.inner.state.graphics.borrow_mut().take();
     }
 
@@ -478,7 +471,8 @@ impl WindowsPlatform {
     /// It drops its reference to the devices when it exits.
     fn stop_vsync_thread(&self) {
         self.cloak_watcher.borrow_mut().take();
-        if let Some(scheduler) = self.frame_scheduler.borrow_mut().take() {
+        self.inner.state.device_monitor.borrow_mut().take();
+        if let Some(scheduler) = self.inner.state.frame_scheduler.borrow_mut().take() {
             scheduler.stop();
         }
     }
@@ -486,7 +480,7 @@ impl WindowsPlatform {
     fn begin_vsync_thread(
         &self,
         scheduler: Arc<FrameScheduler>,
-        mut device_monitor: impl FnMut() -> Result<()> + Send + 'static,
+        device_monitor: SharedDeviceMonitor,
     ) {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
@@ -509,7 +503,9 @@ impl WindowsPlatform {
                     if scheduler.is_stopped() {
                         break;
                     }
-                    if let Err(err) = device_monitor() {
+                    if let Some(monitor) = &mut *device_monitor.lock()
+                        && let Err(err) = (monitor.check)()
+                    {
                         panic!("Device lost: {err}");
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
@@ -550,8 +546,6 @@ impl WindowsPlatform {
                         }
                     }
                 }
-                // It signals the scheduler's event, so it goes first.
-                drop(device_monitor);
             })
             .unwrap();
     }
@@ -815,7 +809,13 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
+        if self.is_windowed() {
+            self.inner.restore_graphics()?;
+        }
+        let window = self
+            .generate_creation_info()
+            .and_then(|info| WindowsWindow::new(handle, options, info))
+            .inspect_err(|_| self.inner.release_graphics_later())?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
@@ -825,6 +825,7 @@ impl Platform for WindowsPlatform {
         });
         // The thread may have used up a wake from before it knew this window.
         window.state.frame_request.wake();
+        self.inner.release_graphics_later();
 
         Ok(Box::new(window))
     }
@@ -1240,6 +1241,66 @@ impl WindowsPlatformInner {
         }))
     }
 
+    /// Creates the graphics session, its check for a lost device and the
+    /// renderers that were released.
+    pub(crate) fn create_graphics(&self) -> Result<()> {
+        let scheduler = self.state.frame_scheduler.borrow().clone();
+        let scheduler = scheduler.context("no graphics while headless")?;
+        let graphics = GraphicsSession::new(self.state.disable_direct_composition)?;
+        self.restore_renderers(&graphics)?;
+        let platform_window: SafeHwnd = self.platform_window().into();
+        let validation_number = WPARAM(self.validation_number);
+        let check = graphics.device_monitor(scheduler.event(), move |recovered| {
+            // The UI thread must finish installing this borrowed snapshot before the
+            // monitor resumes. Posting the pointer instead would outlive the borrow.
+            unsafe {
+                SendMessageW(
+                    platform_window.as_raw(),
+                    WM_GPUI_GPU_DEVICE_LOST,
+                    Some(validation_number),
+                    Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            unsafe {
+                SendMessageW(
+                    platform_window.as_raw(),
+                    WM_GPUI_FORCE_UPDATE_WINDOW,
+                    Some(validation_number),
+                    None,
+                );
+            }
+        });
+        if let Some(monitor) = &*self.state.device_monitor.borrow() {
+            *monitor.lock() = Some(DeviceMonitor {
+                check: Box::new(check),
+                _scheduler: scheduler,
+            });
+        }
+        *self.state.graphics.borrow_mut() = Some(graphics);
+        Ok(())
+    }
+
+    pub(crate) fn platform_window(&self) -> HWND {
+        self.dispatcher.platform_window_handle.as_raw()
+    }
+
+    /// The open windows. The registry isn't locked afterwards, so messages can be
+    /// sent to them.
+    pub(crate) fn windows(&self) -> SmallVec<[(HWND, Rc<WindowsWindowInner>); 4]> {
+        let Some(windows) = self.raw_window_handles.upgrade() else {
+            return SmallVec::new();
+        };
+        let windows = windows.read();
+        windows
+            .iter()
+            .filter_map(|window| {
+                let hwnd = window.as_raw();
+                Some((hwnd, window_from_hwnd(hwnd)?))
+            })
+            .collect()
+    }
+
     fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.raw_window_handles
             .upgrade()?
@@ -1286,6 +1347,10 @@ impl WindowsPlatformInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
                 self.handle_gpui_events(msg, wparam, lparam)
+            }
+            WM_TIMER if wparam.0 == GRAPHICS_RELEASE_TIMER_ID => {
+                self.release_graphics();
+                Some(0)
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
@@ -1366,6 +1431,7 @@ impl WindowsPlatformInner {
         if let Some(windows) = self.raw_window_handles.upgrade() {
             windows.write().retain(|window| window.as_raw() != hwnd);
         }
+        self.release_graphics_later();
     }
 
     #[inline]
@@ -1505,20 +1571,9 @@ impl WindowsPlatformInner {
 
     #[cfg(feature = "d3d11")]
     fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
-        let Some(windows) = self.raw_window_handles.upgrade() else {
-            return;
-        };
         // A recovery callback can re-enter teardown. Never hold the registry lock
         // while dispatching, or send to an HWND recycled since the snapshot.
-        let windows: SmallVec<[_; 4]> = windows
-            .read()
-            .iter()
-            .filter_map(|window| {
-                let hwnd = window.as_raw();
-                Some((hwnd, window_from_hwnd(hwnd)?))
-            })
-            .collect();
-        for (hwnd, window) in windows {
+        for (hwnd, window) in self.windows() {
             if !window.destroyed.get() {
                 unsafe {
                     SendMessageW(

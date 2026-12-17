@@ -1,10 +1,10 @@
 #[cfg(feature = "d3d11")]
 pub(crate) use gpui_renderer_d3d11::{
-    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession,
+    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession, ReleasedRenderer,
 };
 
 #[cfg(not(feature = "d3d11"))]
-pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession};
+pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession, ReleasedRenderer};
 
 #[cfg(not(feature = "d3d11"))]
 mod unavailable {
@@ -41,11 +41,28 @@ mod unavailable {
         ) -> Result<GraphicsRenderer> {
             match *self {}
         }
+
+        pub(crate) fn restore_renderer(
+            &self,
+            _released: &ReleasedRenderer,
+        ) -> Result<GraphicsRenderer> {
+            match *self {}
+        }
     }
 
     pub(crate) enum GraphicsRenderer {}
 
+    pub(crate) struct ReleasedRenderer;
+
+    impl ReleasedRenderer {
+        pub(crate) fn resize(&mut self, _size: Size<DevicePixels>) {}
+    }
+
     impl GraphicsRenderer {
+        pub(crate) fn release(self) -> ReleasedRenderer {
+            match self {}
+        }
+
         pub(crate) fn resize(&mut self, _size: Size<DevicePixels>) {
             match *self {}
         }

@@ -20,7 +20,7 @@ use windows::{
 };
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
-pub use directx_renderer::D3D11Renderer;
+pub use directx_renderer::{D3D11Renderer, ReleasedRenderer};
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
@@ -66,8 +66,21 @@ impl D3D11Session {
             self.disable_direct_composition,
             font_params,
             self.invalidate_devices.clone(),
+            None,
         )
         .context("Creating DirectX renderer")
+    }
+
+    /// Creates the renderer of a window again after [`D3D11Renderer::release`].
+    /// The window must render a fresh scene, because its atlas is empty.
+    pub fn restore_renderer(&self, released: &ReleasedRenderer) -> Result<D3D11Renderer> {
+        released
+            .restore(
+                &self.devices,
+                self.disable_direct_composition,
+                self.invalidate_devices.clone(),
+            )
+            .context("Restoring DirectX renderer")
     }
 
     /// Rebuilds one window's resources using the recovered session's devices.

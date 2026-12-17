@@ -29,7 +29,8 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
-use crate::graphics::{GraphicsRenderer, GraphicsSession};
+use crate::graphics::GraphicsSession;
+use crate::released_graphics::WindowRenderer;
 use crate::*;
 use gpui::*;
 
@@ -68,7 +69,7 @@ pub struct WindowsWindowState {
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
-    pub(crate) renderer: RefCell<GraphicsRenderer>,
+    pub(crate) renderer: RefCell<WindowRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -96,7 +97,7 @@ pub struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
-    platform: Weak<WindowsPlatformInner>,
+    pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: IDropTargetHelper,
@@ -184,7 +185,7 @@ impl WindowsWindowState {
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
-            renderer: RefCell::new(renderer),
+            renderer: RefCell::new(WindowRenderer::Active(renderer)),
             force_render_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
@@ -644,6 +645,9 @@ impl Drop for WindowsWindow {
         self.inner
             .executor
             .spawn(async move {
+                // A dialog can stay open for long, and this window no longer draws.
+                let _ = unsafe { ShowWindow(this.hwnd, SW_HIDE) };
+                this.state.renderer.borrow_mut().release();
                 this.dialog_owner.when_idle().await;
                 if this.destroyed.get() {
                     return;
@@ -1074,11 +1078,11 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        let result = self
-            .state
-            .renderer
-            .borrow_mut()
-            .draw(scene, self.state.background_appearance.get());
+        let mut renderer = self.state.renderer.borrow_mut();
+        let Some(renderer) = renderer.active_mut() else {
+            return;
+        };
+        let result = renderer.draw(scene, self.state.background_appearance.get());
         if result.log_err().is_none() {
             // The vsync thread looks for a lost device when it wakes.
             self.state.frame_request.request();
@@ -1090,11 +1094,15 @@ impl PlatformWindow for WindowsWindow {
         self.state
             .renderer
             .borrow_mut()
+            .active_mut()
+            .context("the graphics are released while no window is shown")?
             .render_to_image(scene, self.state.background_appearance.get())
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.state.renderer.borrow().sprite_atlas()
+        let renderer = self.state.renderer.borrow();
+        let renderer = renderer.active().expect("a new window has its renderer");
+        renderer.sprite_atlas()
     }
 
     fn get_raw_handle(&self) -> HWND {
@@ -1102,7 +1110,8 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.state.renderer.borrow().gpu_specs().log_err()
+        let renderer = self.state.renderer.borrow();
+        renderer.active()?.gpu_specs().log_err()
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {

@@ -96,6 +96,43 @@ pub struct D3D11Renderer {
     devices: Option<DirectXRendererDevices>,
 }
 
+/// What is left of a window's renderer after [`D3D11Renderer::release`].
+pub struct ReleasedRenderer {
+    hwnd: HWND,
+    atlas: Arc<DirectXAtlas>,
+    font_rendering_params: FontRenderingParams,
+    size: Size<DevicePixels>,
+}
+
+impl ReleasedRenderer {
+    /// Records the size to restore the renderer with.
+    pub fn resize(&mut self, new_size: Size<DevicePixels>) {
+        self.size = new_size;
+    }
+
+    pub(crate) fn restore(
+        &self,
+        devices: &DirectXDevices,
+        disable_direct_composition: bool,
+        invalidate_devices: Arc<AtomicBool>,
+    ) -> Result<D3D11Renderer> {
+        D3D11Renderer::new(
+            self.hwnd,
+            devices,
+            disable_direct_composition,
+            self.font_rendering_params,
+            invalidate_devices,
+            Some(self.atlas.clone()),
+        )
+        .and_then(|mut renderer| {
+            renderer.try_resize(self.size)?;
+            Ok(renderer)
+        })
+        // Otherwise the atlas would keep the device.
+        .inspect_err(|_| self.atlas.release())
+    }
+}
+
 /// Direct3D objects
 pub(crate) struct DirectXRendererDevices {
     pub(crate) adapter: IDXGIAdapter1,
@@ -219,6 +256,7 @@ impl D3D11Renderer {
         disable_direct_composition: bool,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
+        atlas: Option<Arc<DirectXAtlas>>,
     ) -> Result<Self> {
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
@@ -226,7 +264,12 @@ impl D3D11Renderer {
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let atlas = if let Some(atlas) = atlas {
+            atlas.handle_device_lost(&devices.device, &devices.device_context);
+            atlas
+        } else {
+            Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context))
+        };
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
@@ -260,6 +303,21 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
         })
+    }
+
+    /// Frees everything on the GPU and lets go of the devices. The atlas stays,
+    /// empty, because the window keeps a reference to it.
+    pub fn release(self) -> ReleasedRenderer {
+        self.atlas.release();
+        ReleasedRenderer {
+            hwnd: self.hwnd,
+            atlas: self.atlas.clone(),
+            font_rendering_params: self.font_rendering_params,
+            size: gpui::size(
+                DevicePixels(self.width as i32),
+                DevicePixels(self.height as i32),
+            ),
+        }
     }
 
     /// Returns the atlas used to store sprites for this renderer.
@@ -1920,7 +1978,8 @@ mod tests {
             subpixel_enhanced_contrast: 0.5,
             is_bgr: false,
         };
-        let mut renderer = D3D11Renderer::new(hwnd, &devices, true, font_params, Arc::default())?;
+        let mut renderer =
+            D3D11Renderer::new(hwnd, &devices, true, font_params, Arc::default(), None)?;
         renderer.try_resize(size(DevicePixels(32), DevicePixels(32)))?;
         renderer.render(&scene, WindowBackgroundAppearance::Opaque)?;
 
@@ -1970,8 +2029,14 @@ mod tests {
         ));
         assert!(reference_count() > unmarked);
 
-        drop(renderer);
+        let released = renderer.release();
         assert_eq!(reference_count(), unmarked);
+
+        // The same scene still renders, at the same size, after a restore.
+        let devices = DirectXDevices::new()?;
+        let mut renderer = released.restore(&devices, true, Arc::default())?;
+        assert_eq!((renderer.width, renderer.height), (32, 32));
+        renderer.render(&scene, WindowBackgroundAppearance::Opaque)?;
         // SAFETY: this thread created the window.
         unsafe { DestroyWindow(hwnd) }?;
         Ok(())

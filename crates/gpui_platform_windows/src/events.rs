@@ -32,6 +32,7 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+pub(crate) const GRAPHICS_RELEASE_TIMER_ID: usize = 2;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
@@ -54,7 +55,7 @@ impl DrawCoordinator {
         }
     }
 
-    fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
+    pub(crate) fn try_begin_draw(&self) -> Option<DrawWindowGuard<'_>> {
         // This only covers the `draw_window` span (which extends past the GPUI
         // draw, through presentation and IME updates). Requests that arrive
         // re-entrantly during GPUI-initiated draws (e.g. key dispatch or
@@ -69,7 +70,7 @@ impl DrawCoordinator {
     }
 }
 
-struct DrawWindowGuard<'a> {
+pub(crate) struct DrawWindowGuard<'a> {
     coordinator: &'a DrawCoordinator,
 }
 
@@ -1289,6 +1290,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         self.report_visibility();
         if wparam.0 == 1 {
+            self.restore_graphics();
             self.draw_window(handle, false);
         }
         None
@@ -1319,6 +1321,13 @@ impl WindowsWindowInner {
                 // The vsync thread draws a window that became presentable.
                 this.state.frame_request.request();
                 let visibility = this.visibility();
+                // Also if nothing changed: a minimized window that is now hidden too
+                // no longer needs the graphics.
+                if visibility == WindowVisibility::Hidden
+                    && let Some(platform) = this.platform.upgrade()
+                {
+                    platform.release_graphics_later();
+                }
                 if this.state.last_visibility.get() == Some(visibility) {
                     return;
                 }
@@ -1358,7 +1367,9 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
+        if let Some(renderer) = self.state.renderer.borrow_mut().active_mut()
+            && let Err(err) = graphics.recover_renderer(renderer)
+        {
             panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes
@@ -1376,8 +1387,26 @@ impl WindowsWindowInner {
         None
     }
 
+    /// The window is about to be shown, or is.
+    fn restore_graphics(&self) {
+        if let Some(platform) = self.platform.upgrade()
+            && let Err(error) = platform.restore_graphics()
+        {
+            panic!("failed to create the graphics device again: {error:#}");
+        }
+    }
+
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
+        if self.state.renderer.borrow().active().is_none() {
+            if !unsafe { IsWindowVisible(handle) }.as_bool() {
+                // A hidden window draws again when it is shown.
+                unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+                return Some(0);
+            }
+            // Not every way to show a window sends `WM_SHOWWINDOW`.
+            self.restore_graphics();
+        }
         let Some(_guard) = self.state.draw_coordinator.try_begin_draw() else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {
@@ -1415,7 +1444,9 @@ impl WindowsWindowInner {
         if force_render {
             // Re-enable drawing after a device loss recovery. The forced render
             // will rebuild the scene with fresh atlas textures.
-            self.state.renderer.borrow_mut().mark_drawable();
+            if let Some(renderer) = self.state.renderer.borrow_mut().active_mut() {
+                renderer.mark_drawable();
+            }
         }
         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
             (None, FrameRequestSource::NativeCallback),
