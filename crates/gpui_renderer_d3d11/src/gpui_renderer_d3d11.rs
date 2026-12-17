@@ -11,7 +11,13 @@ use std::sync::{
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::HWND;
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, HWND},
+        Graphics::Direct3D11::{ID3D11Device, ID3D11Device4},
+    },
+    core::Interface as _,
+};
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
@@ -76,11 +82,17 @@ impl D3D11Session {
 
     /// Returns a check for the frame thread. On device loss the callback receives
     /// the replacement session snapshot to install before drawing again.
+    ///
+    /// Windows signals `removed_event` when a check is due. The event must stay
+    /// open for as long as the returned check lives.
     pub fn device_monitor(
         &self,
+        removed_event: HANDLE,
         on_recovered: impl Fn(&D3D11Session) + Send + 'static,
     ) -> impl FnMut() -> Result<()> + Send + 'static {
         let mut graphics = self.clone();
+        let removed_event = removed_event.0 as isize;
+        let mut _registration = RemovalRegistration::new(&graphics.devices.device, removed_event);
         move || {
             let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
             if let Err(error) = device_lost {
@@ -96,9 +108,38 @@ impl D3D11Session {
                     .context("Failed to recreate new DirectX devices after device lost")
             })?;
             log::info!("DirectX devices successfully recreated.");
+            _registration = RemovalRegistration::new(&graphics.devices.device, removed_event);
 
             on_recovered(&graphics);
             Ok(())
         }
+    }
+}
+
+/// Signals an event when the device is removed, until dropped.
+struct RemovalRegistration {
+    device: ID3D11Device4,
+    cookie: u32,
+}
+
+impl RemovalRegistration {
+    fn new(device: &ID3D11Device, event: isize) -> Option<Self> {
+        let register = || {
+            let device: ID3D11Device4 = device.cast()?;
+            // SAFETY: the caller of `device_monitor` keeps the event open.
+            let cookie = unsafe { device.RegisterDeviceRemovedEvent(HANDLE(event as _)) }?;
+            windows::core::Result::Ok(Self { device, cookie })
+        };
+        // Without it, a failed draw still leads to a check.
+        register()
+            .inspect_err(|error| log::warn!("cannot watch for device removal: {error}"))
+            .ok()
+    }
+}
+
+impl Drop for RemovalRegistration {
+    fn drop(&mut self) {
+        // SAFETY: the cookie came from this device.
+        unsafe { self.device.UnregisterDeviceRemoved(self.cookie) };
     }
 }

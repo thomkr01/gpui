@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -18,6 +19,9 @@ use crate::*;
 /// visual output.
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
 
+/// How long a contact gets frames if Windows can't tell whether it ended.
+const CONTACT_TIMEOUT: Duration = Duration::from_secs(1);
+
 pub(crate) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
@@ -26,6 +30,8 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// The last touchpad contact, until its gesture starts.
+    contact: Cell<Option<(u32, Instant)>>,
 }
 
 impl DirectManipulationHandler {
@@ -86,6 +92,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                contact: Cell::new(None),
             })
         }
     }
@@ -94,20 +101,40 @@ impl DirectManipulationHandler {
         self.scale_factor.set(scale_factor);
     }
 
-    pub fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    /// Returns whether a touchpad gesture may start. It then needs an
+    /// [`update`](Self::update) on every frame.
+    pub fn on_pointer_hit_test(&self, wparam: WPARAM) -> bool {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.contact.set(Some((pointer_id, Instant::now())));
+                return true;
             }
         }
+        false
     }
 
-    pub fn update(&self) {
+    /// Returns whether a gesture or its inertia needs another update.
+    pub fn update(&self) -> bool {
         unsafe {
             self.update_manager.Update(None).log_err();
+            let moving = self.viewport.GetStatus().is_ok_and(|status| {
+                status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA
+            });
+            let touching = !moving
+                && self.contact.get().is_some_and(|(pointer_id, at)| {
+                    let mut info = POINTER_INFO::default();
+                    at.elapsed() < CONTACT_TIMEOUT
+                        || GetPointerInfo(pointer_id, &mut info).is_ok()
+                            && info.pointerFlags.contains(POINTER_FLAG_INCONTACT)
+                });
+            if !touching {
+                self.contact.set(None);
+            }
+            moving || touching
         }
     }
 

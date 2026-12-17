@@ -24,6 +24,7 @@ mod unavailable {
 
         pub(crate) fn device_monitor(
             &self,
+            _removed_event: windows::Win32::Foundation::HANDLE,
             _on_recovered: impl Fn(&Self) + Send + 'static,
         ) -> fn() -> Result<()> {
             match *self {}

@@ -267,6 +267,8 @@ impl WindowsWindowInner {
         self.state.logical_size.set(new_logical_size);
         if should_resize_renderer {
             self.state.renderer.borrow_mut().resize(device_size);
+            // The vsync thread recreates the devices if this failed.
+            self.state.frame_request.request();
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -1314,6 +1316,8 @@ impl WindowsWindowInner {
         let this = self.clone();
         self.executor
             .spawn(async move {
+                // The vsync thread draws a window that became presentable.
+                this.state.frame_request.request();
                 let visibility = this.visibility();
                 if this.state.last_visibility.get() == Some(visibility) {
                     return;
@@ -1366,7 +1370,9 @@ impl WindowsWindowInner {
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-        self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        if self.state.direct_manipulation.on_pointer_hit_test(wparam) {
+            self.state.frame_request.request();
+        }
         None
     }
 
@@ -1379,16 +1385,21 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
+            // loop until the in-progress draw unwinds. Ask the vsync thread for
+            // another frame (see `begin_vsync_thread`), so the deferred frame
+            // still gets drawn, at most one vsync late.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.state.frame_request.request();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        // Before the work: validating afterwards would erase an invalidation from
+        // the vsync thread for a frame that is requested during the work.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
-        self.state.direct_manipulation.update();
+        if self.state.direct_manipulation.update() {
+            self.state.frame_request.request();
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
@@ -1419,7 +1430,6 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         Some(0)
     }
