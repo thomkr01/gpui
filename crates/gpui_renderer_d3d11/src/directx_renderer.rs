@@ -75,7 +75,6 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 pub struct D3D11Renderer {
     hwnd: HWND,
     atlas: Arc<DirectXAtlas>,
-    devices: Option<DirectXRendererDevices>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
@@ -91,10 +90,13 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// Declared last because dropping it flushes the context, which has to happen
+    /// after the fields above release their resources.
+    devices: Option<DirectXRendererDevices>,
 }
 
 /// Direct3D objects
-#[derive(Clone)]
 pub(crate) struct DirectXRendererDevices {
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
@@ -185,6 +187,28 @@ impl DirectXRendererDevices {
             dxgi_device,
             annotation,
         })
+    }
+}
+
+impl Drop for DirectXRendererDevices {
+    /// Lets D3D11 destroy the renderer's resources. The context keeps whatever it
+    /// has bound alive, and only destroys released objects at the next flush or
+    /// present, which may never come if no other window draws.
+    fn drop(&mut self) {
+        let context = &self.device_context;
+        // SAFETY: the context is alive, and each renderer binds these slots again
+        // before it draws. `ClearState` would also reset the rasterizer state, which
+        // renderers sharing the context only set when they create their resources.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.VSSetShaderResources(0, Some(&[const { None }; 4]));
+            context.PSSetShaderResources(0, Some(&[const { None }; 4]));
+            context.VSSetConstantBuffers(0, Some(&[const { None }; 2]));
+            context.PSSetConstantBuffers(0, Some(&[None]));
+            context.VSSetShader(None, None);
+            context.PSSetShader(None, None);
+            context.Flush();
+        }
     }
 }
 
@@ -1831,5 +1855,125 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, ContentMask, PaintedPath, PathBuilder, point, px, size};
+    use windows::{
+        Win32::{
+            Graphics::{
+                Direct3D11::ID3D11DeviceChild,
+                Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+            },
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+        },
+        core::{GUID, IUnknown, w},
+    };
+
+    #[test]
+    fn dropping_a_renderer_frees_its_resources_without_another_frame() -> Result<()> {
+        const MARKER: GUID = GUID::from_u128(0x6d0f4b0e_39d5_4a53_9d0c_0b7f0f6a3920);
+
+        // Paths bind the most resources: their curves and paints as well as instances.
+        let mut triangle = PathBuilder::fill();
+        triangle.move_to(point(px(4.), px(4.)));
+        triangle.line_to(point(px(28.), px(4.)));
+        triangle.line_to(point(px(16.), px(28.)));
+        triangle.close();
+        let content_mask = ContentMask {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(32.), px(32.))),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintedPath::new(
+            triangle.build()?,
+            1.,
+            content_mask,
+            gpui::blue().into(),
+        ));
+        scene.finish();
+
+        // SAFETY: the window is never shown, and is destroyed on this thread.
+        let hwnd = unsafe {
+            let style = WINDOW_EX_STYLE::default();
+            CreateWindowExW(
+                style,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                32,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let devices = DirectXDevices::new()?;
+        let font_params = FontRenderingParams {
+            gamma_ratios: [0.; 4],
+            grayscale_enhanced_contrast: 1.,
+            subpixel_enhanced_contrast: 0.5,
+            is_bgr: false,
+        };
+        let mut renderer = D3D11Renderer::new(hwnd, &devices, true, font_params, Arc::default())?;
+        renderer.try_resize(size(DevicePixels(32), DevicePixels(32)))?;
+        renderer.render(&scene, WindowBackgroundAppearance::Opaque)?;
+
+        // Resources hold a reference to their private data until D3D11 destroys
+        // them, so the marker's reference count tells how many are left.
+        // SAFETY: the call has no preconditions.
+        let marker: IUnknown = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }?.cast()?;
+        let reference_count = || {
+            let reference = std::mem::ManuallyDrop::new(marker.clone());
+            // SAFETY: this releases the reference that `clone` just added.
+            unsafe { (Interface::vtable(&*reference).Release)(Interface::as_raw(&*reference)) }
+        };
+        let unmarked = reference_count();
+
+        let context = &devices.device_context;
+        let (mut target, mut depth) = ([None], None);
+        let (mut views, mut buffers) = ([const { None }; 4], [None]);
+        let (mut vertex_shader, mut pixel_shader) = (None, None);
+        // SAFETY: each getter writes at most the length of the slice it is given.
+        unsafe {
+            context.OMGetRenderTargets(Some(&mut target), Some(&mut depth));
+            context.PSGetShaderResources(0, Some(&mut views));
+            context.PSGetConstantBuffers(0, Some(&mut buffers));
+            context.VSGetShader(&mut vertex_shader, None, None);
+            context.PSGetShader(&mut pixel_shader, None, None);
+        }
+        let bound: Vec<ID3D11DeviceChild> = (target.iter().flatten().map(Interface::cast))
+            .chain(depth.iter().map(Interface::cast))
+            .chain(views.iter().flatten().map(Interface::cast))
+            .chain(buffers.iter().flatten().map(Interface::cast))
+            .chain(vertex_shader.iter().map(Interface::cast))
+            .chain(pixel_shader.iter().map(Interface::cast))
+            .collect::<windows::core::Result<_>>()?;
+        assert!(bound.len() >= 6, "only {} resources bound", bound.len());
+        for resource in &bound {
+            // SAFETY: both objects are alive, and the resource keeps its own reference.
+            unsafe { resource.SetPrivateDataInterface(&MARKER, &marker) }?;
+        }
+        drop((
+            bound,
+            target,
+            depth,
+            views,
+            buffers,
+            vertex_shader,
+            pixel_shader,
+        ));
+        assert!(reference_count() > unmarked);
+
+        drop(renderer);
+        assert_eq!(reference_count(), unmarked);
+        // SAFETY: this thread created the window.
+        unsafe { DestroyWindow(hwnd) }?;
+        Ok(())
     }
 }
