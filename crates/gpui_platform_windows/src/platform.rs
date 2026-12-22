@@ -1,4 +1,5 @@
 mod power;
+mod released_graphics;
 
 use std::{
     cell::{Cell, RefCell},
@@ -69,7 +70,6 @@ pub struct WindowsPlatform {
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
-    disable_direct_composition: bool,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
@@ -98,7 +98,9 @@ pub(crate) struct WindowsPlatformInner {
     shutting_down: Cell<bool>,
     closing_windows: RefCell<Vec<Task<()>>>,
     // The below members will never change throughout the entire lifecycle of the app.
+    platform_window: HWND,
     validation_number: usize,
+    disable_direct_composition: bool,
     foreground: ForegroundQueue,
 }
 
@@ -108,6 +110,8 @@ struct WindowsPlatformState {
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
+    /// Windowed, but without `graphics` because no window is shown.
+    graphics_released: Cell<bool>,
     vsync: RefCell<Option<Arc<VsyncWorker>>>,
     power_mode: Cell<PowerMode>,
     effective_power: RefCell<Option<(power::Registration, Task<()>)>>,
@@ -135,6 +139,7 @@ impl WindowsPlatformState {
             current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
             cursor_visible: Cell::new(true),
             graphics: RefCell::new(None),
+            graphics_released: Cell::new(false),
             vsync: RefCell::new(None),
             power_mode: Cell::new(PowerMode::Unknown),
             effective_power: RefCell::new(None),
@@ -273,8 +278,6 @@ impl WindowsPlatform {
         let handle = result?;
         inner.monitor_power_mode(power_subscription);
 
-        let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
-            .is_ok_and(|value| value == "true" || value == "1");
         let foreground_executor = inner.foreground.executor().clone();
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
@@ -301,7 +304,6 @@ impl WindowsPlatform {
             text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
-            disable_direct_composition,
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
@@ -312,6 +314,12 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.windows.get(hwnd)
+    }
+
+    /// Ends the wait after the last window was hidden.
+    #[cfg(all(test, feature = "d3d11"))]
+    pub(crate) fn release_graphics_for_test(&self) {
+        self.inner.release_graphics();
     }
 
     #[cfg(test)]
@@ -346,7 +354,8 @@ impl WindowsPlatform {
     }
 
     fn is_windowed(&self) -> bool {
-        self.inner.state.graphics.borrow().is_some()
+        let state = &self.inner.state;
+        state.graphics.borrow().is_some() || state.graphics_released.get()
     }
 
     /// Connects in the initial windowing mode, before the app finishes launching.
@@ -375,14 +384,17 @@ impl WindowsPlatform {
             log::info!("starting headless: {error:#}");
             return;
         }
-        self.attach_gpu()
+        self.inner
+            .attach_gpu()
             .unwrap_or_else(|error| panic!("failed to initialize graphics: {error:#}"));
     }
+}
 
+impl WindowsPlatformInner {
     fn attach_gpu(&self) -> Result<()> {
         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
-        let platform_window: SafeHwnd = self.handle.into();
-        let validation_number = WPARAM(self.inner.validation_number);
+        let platform_window: SafeHwnd = self.platform_window.into();
+        let validation_number = WPARAM(self.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {
             // The UI thread must finish installing this borrowed snapshot before the
             // monitor resumes. Posting the pointer instead would outlive the borrow.
@@ -404,23 +416,30 @@ impl WindowsPlatform {
                 );
             }
         });
-        *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
+        let graphics = WindowGraphics::D3D11(graphics);
+        #[cfg(feature = "d3d11")]
+        self.restore_renderers(&graphics)?;
+        *self.state.graphics.borrow_mut() = Some(graphics);
         self.begin_vsync_thread(device_monitor);
+        self.release_graphics_later();
         Ok(())
     }
 
     /// Stops vsync and releases the graphics session. No window may be open.
     fn detach_gpu(&self) {
-        self.inner.replace_vsync(None);
-        self.inner.state.graphics.borrow_mut().take();
+        self.cancel_graphics_release();
+        self.state.graphics_released.set(false);
+        self.replace_vsync(None);
+        self.state.graphics.borrow_mut().take();
     }
 
     fn begin_vsync_thread(&self, device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
         let worker = Arc::new(VsyncWorker::default());
-        self.inner.replace_vsync(Some(worker.clone()));
-        let all_windows = self.inner.windows.vsync_windows();
+        self.replace_vsync(Some(worker.clone()));
+        let all_windows = self.windows.vsync_windows();
 
-        self.foreground_executor
+        self.foreground
+            .executor()
             .background_executor()
             .dedicated()
             .name("VSyncProvider")
@@ -582,12 +601,12 @@ impl Platform for WindowsPlatform {
         Task::ready(match request {
             WindowingRequest::Headless if !windowed => Err(anyhow!("already headless")),
             WindowingRequest::Headless => {
-                self.detach_gpu();
+                self.inner.detach_gpu();
                 Ok(())
             }
             WindowingRequest::Windowed(_) if windowed => Err(anyhow!("already windowed")),
             WindowingRequest::Windowed(environment) => {
-                check_can_show_windows(&environment).and_then(|()| self.attach_gpu())
+                check_can_show_windows(&environment).and_then(|()| self.inner.attach_gpu())
             }
         })
     }
@@ -730,6 +749,7 @@ impl Platform for WindowsPlatform {
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
         anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
+        self.inner.restore_graphics()?;
         let graphics = self
             .inner
             .state
@@ -741,7 +761,9 @@ impl Platform for WindowsPlatform {
             .window_resources
             .as_ref()
             .context("cannot open windows while headless")?;
-        resources.open(handle, options, graphics)
+        let window = resources.open(handle, options, graphics);
+        self.inner.release_graphics_later();
+        window
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -1158,7 +1180,10 @@ impl WindowsPlatformInner {
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
+            platform_window: hwnd,
             validation_number: context.validation_number,
+            disable_direct_composition: std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
+                .is_ok_and(|value| value == "true" || value == "1"),
         }))
     }
 
@@ -1234,6 +1259,10 @@ impl WindowsPlatformInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
                 self.handle_gpui_events(msg, wparam, lparam)
+            }
+            WM_TIMER if wparam.0 == released_graphics::RELEASE_TIMER_ID => {
+                self.release_graphics();
+                Some(0)
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(),

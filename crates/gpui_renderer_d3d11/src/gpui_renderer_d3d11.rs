@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
-pub use directx_renderer::D3D11Renderer;
+pub use directx_renderer::{D3D11Renderer, ReleasedRenderer};
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
 
@@ -67,6 +67,14 @@ impl D3D11Session {
             self.invalidate_devices.clone(),
         )
         .context("Creating DirectX renderer")
+    }
+
+    /// Creates the renderer of a window again after [`D3D11Renderer::release`].
+    /// The window must render a fresh scene, because its atlas is empty.
+    pub fn restore_renderer(&self, released: &ReleasedRenderer) -> Result<D3D11Renderer> {
+        released
+            .restore(&self.devices, self.invalidate_devices.clone())
+            .context("Restoring DirectX renderer")
     }
 
     /// Rebuilds one window's resources using the recovered session's devices.

@@ -403,6 +403,29 @@ mod tests {
     }
 
     #[test]
+    fn a_released_renderer_draws_again_on_new_devices() -> Result<()> {
+        let size = gpui::size(DevicePixels(16), DevicePixels(8));
+        let devices = DirectXDevices::new()?;
+        let mut renderer =
+            D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+        renderer.try_resize(size)?;
+        renderer.render(&Scene::default(), CLEAR_COLOR)?;
+        let expected = renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?;
+
+        let released = renderer.release();
+        drop(renderer);
+        drop(devices);
+
+        let mut renderer = released.restore(&DirectXDevices::new()?, Default::default())?;
+        renderer.render(&Scene::default(), CLEAR_COLOR)?;
+        assert_eq!(
+            renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
     fn headless_renderer_reuses_target_for_same_size() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
 

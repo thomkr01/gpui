@@ -124,6 +124,46 @@ pub struct D3D11Renderer {
     devices: Option<DirectXRendererDevices>,
 }
 
+/// What is left of a window's renderer after [`D3D11Renderer::release`].
+pub struct ReleasedRenderer {
+    target: RenderTargetKind,
+    atlas: Rc<DirectXAtlas>,
+    font_rendering_params: FontRenderingParams,
+    size: Size<DevicePixels>,
+}
+
+impl ReleasedRenderer {
+    /// Records the size to restore the renderer with.
+    pub fn resize(&mut self, new_size: Size<DevicePixels>) {
+        self.size = new_size;
+    }
+
+    /// Returns the window's atlas, which is empty.
+    pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
+        self.atlas.clone()
+    }
+
+    pub(crate) fn restore(
+        &self,
+        devices: &DirectXDevices,
+        invalidate_devices: Arc<AtomicBool>,
+    ) -> Result<D3D11Renderer> {
+        D3D11Renderer::with_target(
+            self.target,
+            devices,
+            self.font_rendering_params,
+            invalidate_devices,
+            Some(self.atlas.clone()),
+        )
+        .and_then(|mut renderer| {
+            renderer.try_resize(self.size)?;
+            Ok(renderer)
+        })
+        // Otherwise the atlas would keep the device.
+        .inspect_err(|_| self.atlas.release())
+    }
+}
+
 /// Direct3D objects
 pub(crate) struct DirectXRendererDevices {
     pub(crate) adapter: IDXGIAdapter1,
@@ -253,6 +293,7 @@ impl D3D11Renderer {
             directx_devices,
             font_rendering_params,
             invalidate_devices,
+            None,
         )
     }
 
@@ -267,6 +308,7 @@ impl D3D11Renderer {
             directx_devices,
             font_rendering_params,
             Arc::new(AtomicBool::new(false)),
+            None,
         )
     }
 
@@ -275,11 +317,17 @@ impl D3D11Renderer {
         directx_devices: &DirectXDevices,
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
+        atlas: Option<Rc<DirectXAtlas>>,
     ) -> Result<Self> {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Creating DirectX devices")?;
-        let atlas = Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let atlas = if let Some(atlas) = atlas {
+            atlas.handle_device_lost(&devices.device, &devices.device_context);
+            atlas
+        } else {
+            Rc::new(DirectXAtlas::new(&devices.device, &devices.device_context))
+        };
 
         let resources =
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
@@ -303,6 +351,22 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
         })
+    }
+
+    /// Empties the atlas and returns what is needed to create the renderer again.
+    /// The atlas itself stays, because the window keeps a reference to it. Drop
+    /// this renderer to free the rest and let go of the devices.
+    pub fn release(&self) -> ReleasedRenderer {
+        self.atlas.release();
+        ReleasedRenderer {
+            target: self.target,
+            atlas: self.atlas.clone(),
+            font_rendering_params: self.font_rendering_params,
+            size: gpui::size(
+                DevicePixels(self.width as i32),
+                DevicePixels(self.height as i32),
+            ),
+        }
     }
 
     /// Returns the atlas used to store sprites for this renderer.

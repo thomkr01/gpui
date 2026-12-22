@@ -1429,6 +1429,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         self.report_visibility();
         if wparam.0 == 1 {
+            self.restore_graphics();
             self.draw_window(handle, false);
         }
         None
@@ -1621,6 +1622,12 @@ impl WindowsWindowInner {
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
+        if self.state.renderer.borrow().is_released() {
+            // The window is hidden, and draws again when it is shown.
+            // SAFETY: `handle` is this live window, which is handling a message.
+            unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            return Some(0);
+        }
         let Some(_guard) = self.resources.draw_coordinator.try_begin_draw() else {
             log::debug!("deferring re-entrant draw of window {handle:?}");
             if force_render {

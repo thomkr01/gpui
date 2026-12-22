@@ -65,18 +65,51 @@ impl WindowGraphics {
     }
 }
 
+#[cfg(feature = "d3d11")]
+impl WindowGraphics {
+    /// Creates the renderer of a window again. Returns whether it was released.
+    pub(crate) fn restore_renderer(&self, renderer: &mut GraphicsRenderer) -> Result<bool> {
+        match (self, &*renderer) {
+            (Self::D3D11(session), GraphicsRenderer::Released(released)) => {
+                *renderer = GraphicsRenderer::D3D11(session.restore_renderer(released)?);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
 pub(crate) enum GraphicsRenderer {
     #[cfg(feature = "d3d11")]
     D3D11(gpui_renderer_d3d11::D3D11Renderer),
+    /// No window is shown, so the app let go of the graphics device.
+    #[cfg(feature = "d3d11")]
+    Released(gpui_renderer_d3d11::ReleasedRenderer),
     #[cfg(test)]
     Unrendered,
 }
 
 impl GraphicsRenderer {
     #[cfg(feature = "d3d11")]
+    pub(crate) fn release(&mut self) {
+        if let Self::D3D11(renderer) = self {
+            *self = Self::Released(renderer.release());
+        }
+    }
+
+    pub(crate) fn is_released(&self) -> bool {
+        #[cfg(feature = "d3d11")]
+        if let Self::Released(_) = self {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "d3d11")]
     pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
         match self {
             Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+            Self::Released(_) => None,
             #[cfg(test)]
             Self::Unrendered => None,
         }
@@ -86,6 +119,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.mark_drawable(),
+            #[cfg(feature = "d3d11")]
+            Self::Released(_) => {}
             #[cfg(test)]
             Self::Unrendered => {}
         }
@@ -95,6 +130,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.resize(_size),
+            #[cfg(feature = "d3d11")]
+            Self::Released(ref mut renderer) => renderer.resize(_size),
             #[cfg(test)]
             Self::Unrendered => {}
         }
@@ -108,6 +145,9 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.draw(_scene, _background),
+            // The window draws again when it is shown.
+            #[cfg(feature = "d3d11")]
+            Self::Released(_) => Ok(()),
             #[cfg(test)]
             Self::Unrendered => Ok(()),
         }
@@ -122,6 +162,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.render_to_image(_scene, _background),
+            #[cfg(feature = "d3d11")]
+            Self::Released(_) => anyhow::bail!("the graphics are released"),
             #[cfg(test)]
             Self::Unrendered => anyhow::bail!("Cannot capture an unrendered test window"),
         }
@@ -131,6 +173,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => renderer.sprite_atlas(),
+            #[cfg(feature = "d3d11")]
+            Self::Released(ref renderer) => renderer.sprite_atlas(),
             #[cfg(test)]
             Self::Unrendered => Rc::new(gpui::HeadlessAtlas::default()),
         }
@@ -140,6 +184,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => gpui_util::ResultExt::log_err(renderer.gpu_specs()),
+            #[cfg(feature = "d3d11")]
+            Self::Released(_) => None,
             #[cfg(test)]
             Self::Unrendered => None,
         }

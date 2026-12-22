@@ -531,7 +531,48 @@ impl WindowsWindowInner {
             && is_shown_and_not_minimized(self.hwnd)
             && let Some(platform) = self.resources.platform.upgrade()
         {
+            // Not every way to show a window sends `WM_SHOWWINDOW`.
+            self.restore_graphics();
             platform.wake_vsync();
+        }
+    }
+
+    /// Whether the window is on the screen or minimized.
+    pub(crate) fn is_shown(&self) -> bool {
+        // SAFETY: IsWindowVisible queries the HWND without retaining it.
+        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    pub(crate) fn is_drawing(&self) -> bool {
+        self.resources.draw_coordinator.drawing.get()
+    }
+
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn release_renderer(&self) {
+        self.state.renderer.borrow_mut().release();
+    }
+
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn restore_renderer(&self, graphics: &WindowGraphics) -> Result<()> {
+        if graphics.restore_renderer(&mut self.state.renderer.borrow_mut())? {
+            // The atlas is empty, so cached views must render again.
+            self.state.force_render_pending.set(true);
+        }
+        Ok(())
+    }
+
+    /// The window is about to be shown, or is.
+    fn restore_graphics(&self) {
+        if let Some(platform) = self.resources.platform.upgrade()
+            && let Err(error) = platform.restore_graphics()
+        {
+            panic!("failed to create the graphics device again: {error:#}");
+        }
+    }
+
+    fn release_graphics_later(&self) {
+        if let Some(platform) = self.resources.platform.upgrade() {
+            platform.release_graphics_later();
         }
     }
 
@@ -545,6 +586,7 @@ impl WindowsWindowInner {
 
     fn unregister(&self) {
         self.resources.registry.remove(self.hwnd);
+        self.release_graphics_later();
     }
 
     /// Whether the window is being presented: shown and not minimized. Windows
@@ -772,9 +814,11 @@ impl WindowsWindowInner {
         let Some(show) = self.state.pending_show.take() else {
             return;
         };
+        self.restore_graphics();
         if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
             request_frame(RequestFrameOptions {
                 require_presentation: true,
+                force_render: self.state.force_render_pending.take(),
                 ..Default::default()
             });
             self.state.callbacks.request_frame.set(Some(request_frame));
@@ -2274,6 +2318,9 @@ unsafe extern "system" fn window_procedure(
         // deliver nested size messages and restore the frame callback first.
         if matches!(msg, WM_WINDOWPOSCHANGED | WM_STYLECHANGED | WM_SIZE) {
             inner.wake_vsync_if_shown();
+            if !inner.is_shown() {
+                inner.release_graphics_later();
+            }
         }
         result
     } else {
@@ -2633,6 +2680,85 @@ mod tests {
                 let needs_vsync =
                     vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
                 anyhow::ensure!(!needs_vsync);
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn the_graphics_are_released_only_while_no_window_is_shown() -> anyhow::Result<()> {
+        use gpui::{DevicePixels, Platform, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_SHOWWINDOW, ShowWindow,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                let running = || {
+                    let state = platform.debug_state();
+                    let running = state["graphics_available"] == true;
+                    assert_eq!(state["vsync_running"], running);
+                    assert_eq!(window.state.renderer.borrow().is_released(), !running);
+                    running
+                };
+                let show = |command| {
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, command);
+                    }
+                };
+                let atlas = window.state.renderer.borrow().sprite_atlas();
+
+                anyhow::ensure!(running());
+                platform.release_graphics_for_test();
+                anyhow::ensure!(!running(), "kept for a hidden window");
+                anyhow::ensure!(platform.graphical_environment().is_some());
+
+                // A size set meanwhile is used when the window is shown.
+                let resized = gpui::size(DevicePixels(320), DevicePixels(200));
+                window.state.renderer.borrow_mut().resize(resized);
+
+                show(SW_SHOWNA);
+                anyhow::ensure!(running(), "not back when shown");
+                anyhow::ensure!(Rc::ptr_eq(
+                    &atlas,
+                    &window.state.renderer.borrow().sprite_atlas()
+                ));
+                platform.release_graphics_for_test();
+                anyhow::ensure!(running(), "released for a shown window");
+                show(SW_SHOWMINNOACTIVE);
+                platform.release_graphics_for_test();
+                anyhow::ensure!(running(), "released for a minimized window");
+
+                show(SW_SHOWNOACTIVATE);
+                show(SW_HIDE);
+                platform.release_graphics_for_test();
+                anyhow::ensure!(!running());
+                // Unlike ShowWindow, this sends no WM_SHOWWINDOW.
+                window
+                    .state
+                    .place_rect(Default::default(), SWP_SHOWWINDOW)?;
+                anyhow::ensure!(running(), "not back when placed and shown");
+
+                show(SW_HIDE);
+                platform.release_graphics_for_test();
+                anyhow::ensure!(!running());
+                let options = gpui::WindowOptions {
+                    show: false,
+                    ..Default::default()
+                };
+                let opened = cx.update(|_, cx| {
+                    cx.open_window(options, |_, cx| gpui::AppContext::new(cx, |_| gpui::Empty))
+                })?;
+                opened.await?;
+                anyhow::ensure!(running(), "not back for a new window");
                 Ok(())
             },
         )?

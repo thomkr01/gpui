@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use etagere::AtlasAllocator;
 use std::cell::RefCell;
 use windows::Win32::Graphics::{
@@ -39,8 +40,8 @@ pub(crate) struct DirectXAtlas {
 }
 
 struct DirectXAtlasTextures {
-    device: ID3D11Device,
-    device_context: ID3D11DeviceContext,
+    /// `None` while the graphics are released.
+    device: Option<(ID3D11Device, ID3D11DeviceContext)>,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
@@ -61,8 +62,7 @@ struct DirectXAtlasTexture {
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
         let state = AtlasState::new(DirectXAtlasTextures {
-            device: device.clone(),
-            device_context: device_context.clone(),
+            device: Some((device.clone(), device_context.clone())),
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
@@ -92,9 +92,18 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
+        self.reset(Some((device.clone(), device_context.clone())));
+    }
+
+    /// Drops every texture and the device. Insertions fail until
+    /// [`handle_device_lost`](Self::handle_device_lost) sets a new device.
+    pub(crate) fn release(&self) {
+        self.reset(None);
+    }
+
+    fn reset(&self, device: Option<(ID3D11Device, ID3D11DeviceContext)>) {
         self.state.borrow_mut().clear(|textures| {
-            textures.device = device.clone();
-            textures.device_context = device_context.clone();
+            textures.device = device;
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
@@ -150,13 +159,14 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        let (_, device_context) = self.device.clone().context("the graphics are released")?;
         let tile = self
             .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        texture.upload(&device_context, tile.bounds, bytes);
         Ok(tile)
     }
 
@@ -233,6 +243,7 @@ impl DirectXAtlasTextures {
         dedicated: bool,
         is_image: bool,
     ) -> Option<&mut DirectXAtlasTexture> {
+        let (device, _) = self.device.clone()?;
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
         } else {
@@ -277,7 +288,7 @@ impl DirectXAtlasTextures {
         unsafe {
             // This only returns None if the device is lost, which we will recreate later.
             // So it's ok to return None here.
-            self.device
+            device
                 .CreateTexture2D(&texture_desc, None, Some(&mut texture))
                 .ok()?;
         }
@@ -291,7 +302,7 @@ impl DirectXAtlasTextures {
         let index = texture_list.free_list.pop();
         let view = unsafe {
             let mut view = None;
-            self.device
+            device
                 .CreateShaderResourceView(&texture, None, Some(&mut view))
                 .ok()?;
             [view]
