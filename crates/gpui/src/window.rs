@@ -2008,7 +2008,7 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
-                let power_state = handle
+                let Some((thermal_state, power_mode)) = handle
                     .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
                     .with_context(|| {
                         format!(
@@ -2016,7 +2016,14 @@ impl Window {
                             handle.window_id()
                         )
                     })
-                    .log_err();
+                    .log_err()
+                else {
+                    // The app is being updated, e.g. because it shows this window, so
+                    // nothing can be drawn. Ask again and don't lose the forced render.
+                    deferred_force_render |= force_render;
+                    invalidator.wake_platform();
+                    return;
+                };
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
@@ -2041,8 +2048,6 @@ impl Window {
                     && !request_frame_options.bypass_inactive_throttling
                     && !active.get()
                     && !high_rate_input;
-                let (thermal_state, power_mode) =
-                    power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
                     inactive_without_high_rate_input,
