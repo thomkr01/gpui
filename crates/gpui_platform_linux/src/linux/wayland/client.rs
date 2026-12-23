@@ -55,6 +55,10 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
     zwp_primary_selection_source_v1,
 };
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
+    zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
+};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
@@ -85,7 +89,8 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    window::WaylandWindowStatePtr,
+    layer_move::Follows,
+    window::{LayerMoved, WaylandWindowStatePtr},
 };
 
 use crate::linux::released_graphics::GraphicsRelease;
@@ -264,6 +269,8 @@ pub(crate) struct Globals {
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
     text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
+    relative_pointer_manager: Option<ZwpRelativePointerManagerV1>,
+    pub(super) is_kwin: bool,
     pub(super) dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(super) system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
     pub(super) executor: ForegroundExecutor,
@@ -315,6 +322,11 @@ impl Globals {
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
+            relative_pointer_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            is_kwin: globals.contents().with_list(|list| {
+                list.iter()
+                    .any(|global| global.interface == "org_kde_plasma_shell")
+            }),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
@@ -401,6 +413,11 @@ pub(crate) struct WaylandClientState {
     pub(super) capslock: Capslock,
     axis_source: AxisSource,
     pub(super) mouse_location: Option<Point<Pixels>>,
+    relative_pointer: Option<ZwpRelativePointerV1>,
+    /// How far the mouse has moved over our windows, all moves added up.
+    mouse_travel: Point<Pixels>,
+    /// Found out with the first layer surface that is dragged.
+    layer_move_follows: Option<Follows>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
@@ -685,6 +702,15 @@ impl WaylandClientStatePtr {
             .borrow()
             .serial_tracker
             .activation_context()
+    }
+
+    /// Where the pointer is in the window it is over, while a button is held, and how far the
+    /// mouse has moved in all.
+    pub(super) fn held_pointer(&self) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        let client = self.get_client();
+        let state = client.borrow();
+        state.button_pressed?;
+        Some((state.mouse_location?, state.mouse_travel))
     }
 
     pub(super) fn start_external_drag(
@@ -1150,6 +1176,9 @@ impl WaylandConnection {
             scroll_event_received: false,
             axis_source: AxisSource::Wheel,
             mouse_location: None,
+            relative_pointer: None,
+            mouse_travel: Point::default(),
+            layer_move_follows: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
@@ -1734,6 +1763,7 @@ delegate_noop!(WaylandClientStatePtr: ignore wl_region::WlRegion);
 delegate_noop!(WaylandClientStatePtr: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(WaylandClientStatePtr: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur_manager::OrgKdeKwinBlurManager);
 delegate_noop!(WaylandClientStatePtr: ignore ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1);
@@ -1763,6 +1793,39 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         // so frame timing measures from receipt, as the other platforms do.
         if let wl_callback::Event::Done { .. } = event {
             window.frame_callback_fired(PlatformFrameSignal::capture(Instant::now));
+        }
+    }
+}
+
+impl Dispatch<WlCallback, LayerMoved> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        LayerMoved(surface_id): &LayerMoved,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let window = get_window(&mut client.borrow_mut(), surface_id);
+        if let Some(window) = window {
+            window.layer_move_done();
+        }
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+            let client = this.get_client();
+            client.borrow_mut().mouse_travel += point(px(dx as f32), px(dy as f32));
         }
     }
 }
@@ -2065,6 +2128,15 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
                     },
                 );
+
+                if let Some(relative_pointer) = state.relative_pointer.take() {
+                    relative_pointer.destroy();
+                }
+                state.relative_pointer = state
+                    .globals
+                    .relative_pointer_manager
+                    .as_ref()
+                    .map(|manager| manager.get_relative_pointer(&pointer, qh, ()));
 
                 if let Some(wl_pointer) = &state.wl_pointer {
                     wl_pointer.release();
@@ -2567,6 +2639,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = state.mouse_focused_window.clone() {
+                    let (at, travel) = (state.mouse_location.unwrap(), state.mouse_travel);
+                    if window.layer_move_pointer(at, travel, &mut state.layer_move_follows) {
+                        return;
+                    }
                     if window.is_blocked() {
                         let default_style = CursorStyle::Arrow;
                         if state.cursor_style != Some(default_style) {
@@ -2697,6 +2773,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 click_count: state.click.current_count,
                             });
                             drop(state);
+                            window.layer_move_release();
                             window.handle_input(input);
                         }
                     }

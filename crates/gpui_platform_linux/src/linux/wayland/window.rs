@@ -14,7 +14,7 @@ use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
-    Proxy,
+    Connection, Proxy,
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
@@ -31,18 +31,23 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{
+    display::WaylandDisplay,
+    layer_move::{Follows, LayerMove},
+    serial::SerialKind,
+};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, DisplayId,
+    ExternalDragPayload, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
+    point,
     popup::PopupOptions,
     px, size,
 };
@@ -141,6 +146,7 @@ pub(super) struct WaylandWindowState {
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
+    layer_move: Option<LayerMove>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
@@ -182,13 +188,11 @@ impl WaylandSurfaceState {
                 super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
             );
 
-            if let Some(margin) = options.margin {
-                layer_surface.set_margin(
-                    f32::from(margin.0) as i32,
-                    f32::from(margin.1) as i32,
-                    f32::from(margin.2) as i32,
-                    f32::from(margin.3) as i32,
-                )
+            let margin = options.margin.map(|(top, right, bottom, left)| {
+                [top, right, bottom, left].map(|side| f32::from(side) as i32)
+            });
+            if let Some([top, right, bottom, left]) = margin {
+                layer_surface.set_margin(top, right, bottom, left);
             }
 
             if let Some(exclusive_zone) = options.exclusive_zone {
@@ -203,6 +207,7 @@ impl WaylandSurfaceState {
                 WaylandLayerSurfaceState::new(
                     layer_surface,
                     options.anchor,
+                    margin.unwrap_or_default(),
                     params.window_bounds.get_bounds().size,
                 ),
             ));
@@ -335,6 +340,8 @@ pub(super) struct WaylandXdgSurfaceState {
 pub(super) struct WaylandLayerSurfaceState {
     layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     anchor: Anchor,
+    /// Top, right, bottom and left, as in the request.
+    margin: [i32; 4],
     /// Last `set_size` request in protocol units. A zero axis is left to the compositor.
     requested_size: Size<u32>,
 }
@@ -343,11 +350,13 @@ impl WaylandLayerSurfaceState {
     fn new(
         layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         anchor: Anchor,
+        margin: [i32; 4],
         size: Size<Pixels>,
     ) -> Self {
         let mut layer = Self {
             layer_surface,
             anchor,
+            margin,
             requested_size: Size::default(),
         };
         layer.request_size(size);
@@ -358,6 +367,24 @@ impl WaylandLayerSurfaceState {
         let size = size.map(|dimension| f32::from(dimension) as u32);
         self.requested_size = size;
         self.layer_surface.set_size(size.width, size.height);
+    }
+
+    /// Whether the surface has a place: it hangs on one edge of the screen each way.
+    fn has_origin(&self) -> bool {
+        self.anchor == Anchor::TOP | Anchor::LEFT
+    }
+
+    /// The place on the screen, measured from its upper left corner. It counts from the next commit.
+    fn set_origin(&mut self, origin: Point<Pixels>) {
+        let [top, right, bottom, left] = &mut self.margin;
+        *top = f32::from(origin.y).round() as i32;
+        *left = f32::from(origin.x).round() as i32;
+        self.layer_surface.set_margin(*top, *right, *bottom, *left);
+    }
+
+    fn origin(&self) -> Point<Pixels> {
+        let [top, _, _, left] = self.margin;
+        point(px(left as f32), px(top as f32))
     }
 
     fn configured_size(&self, width: u32, height: u32, current: Size<Pixels>) -> Size<Pixels> {
@@ -611,7 +638,20 @@ pub(crate) struct WaylandWindowStatePtr {
     frame_ping: Ping,
 }
 
+/// Marks the answer that tells that a layer surface was moved.
+pub(super) struct LayerMoved(pub(super) ObjectId);
+
 impl WaylandWindowState {
+    /// Moves a layer surface that has a place. The caller commits.
+    fn move_layer(&mut self, origin: Point<Pixels>) {
+        if let WaylandSurfaceState::LayerShell(layer) = &mut self.surface_state
+            && layer.has_origin()
+        {
+            layer.set_origin(origin);
+            self.bounds.origin = layer.origin();
+        }
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -626,7 +666,10 @@ impl WaylandWindowState {
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
         let mut bounds = options.window_bounds.get_bounds();
-        if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
+        if let WaylandSurfaceState::LayerShell(layer) = &surface_state {
+            if layer.has_origin() {
+                bounds.origin = layer.origin();
+            }
             // Zero is a protocol request for layer-shell, but not a valid drawable dimension.
             bounds.size = bounds
                 .size
@@ -703,6 +746,7 @@ impl WaylandWindowState {
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
             in_progress_window_controls: None,
+            layer_move: None,
             window_controls: WindowControls::default(),
             client_inset: None,
             client_corner_radii: Corners::default(),
@@ -960,6 +1004,79 @@ impl WaylandWindowStatePtr {
     pub(crate) fn add_child(&self, child: ObjectId, blocking: bool) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child, blocking);
+    }
+
+    /// Starts to move a layer surface with the pointer. `travel` is how far the mouse has moved so
+    /// far, from any start.
+    fn start_layer_move(&self, travel: Point<Pixels>, pointer: Point<Pixels>) {
+        let mut state = self.state.borrow_mut();
+        if let WaylandSurfaceState::LayerShell(layer) = &state.surface_state
+            && layer.has_origin()
+        {
+            // KWin is the one that is known to go by the surface.
+            let likely = if state.globals.is_kwin {
+                Follows::Surface
+            } else {
+                Follows::Press
+            };
+            state.layer_move = Some(LayerMove::new(layer.origin(), pointer, travel, likely));
+        }
+    }
+
+    /// Returns whether the pointer moves this surface. Then the move is nothing else.
+    pub(crate) fn layer_move_pointer(
+        &self,
+        pointer: Point<Pixels>,
+        travel: Point<Pixels>,
+        follows: &mut Option<Follows>,
+    ) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(layer_move) = state.layer_move.as_mut() else {
+            return false;
+        };
+        let step = layer_move.pointer_moved(pointer, travel, follows);
+        self.step_layer_move(state, step);
+        true
+    }
+
+    pub(crate) fn layer_move_release(&self) {
+        let mut state = self.state.borrow_mut();
+        if let Some(layer_move) = state.layer_move.as_mut() {
+            layer_move.release();
+        }
+        self.step_layer_move(state, None);
+    }
+
+    /// The compositor has done what was asked before.
+    pub(crate) fn layer_move_done(&self) {
+        let mut state = self.state.borrow_mut();
+        let step = state.layer_move.as_mut().and_then(LayerMove::moved);
+        self.step_layer_move(state, step);
+    }
+
+    fn step_layer_move(&self, mut state: RefMut<WaylandWindowState>, step: Option<Point<Pixels>>) {
+        if let Some(origin) = step {
+            state.move_layer(origin);
+            state.surface.commit();
+            // Requests are done in order, so the answer comes when the surface has moved.
+            if let Some(backend) = state.surface.backend().upgrade() {
+                let display = Connection::from_backend(backend).display();
+                display.sync(&state.globals.qh, LayerMoved(state.surface.id()));
+            }
+        }
+        if state.layer_move.as_ref().is_some_and(LayerMove::is_over) {
+            state.layer_move = None;
+            drop(state);
+            self.report_moved();
+        }
+    }
+
+    fn report_moved(&self) {
+        let callback = self.callbacks.borrow_mut().moved.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().moved = Some(fun);
+        }
     }
 
     pub(crate) fn is_blocked(&self) -> bool {
@@ -1808,6 +1925,31 @@ impl PlatformWindow for WaylandWindow {
             .detach();
     }
 
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, _: Option<DisplayId>) {
+        if self.is_fullscreen() {
+            return;
+        }
+        let mut state = self.borrow_mut();
+        let before = state.bounds;
+        state.move_layer(bounds.origin);
+        let moved = state.bounds.origin != before.origin;
+        if moved {
+            state.surface.commit();
+        }
+        drop(state);
+        if bounds.size != before.size {
+            self.resize(bounds.size);
+        }
+        if moved {
+            // Its owner can be in the middle of something.
+            let window = self.0.clone();
+            let executor = self.borrow().globals.executor.clone();
+            executor
+                .spawn(async move { window.report_moved() })
+                .detach();
+        }
+    }
+
     fn scale_factor(&self) -> f32 {
         self.borrow().scale
     }
@@ -2126,6 +2268,9 @@ impl PlatformWindow for WaylandWindow {
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel._move(&state.globals.seat, serial.as_raw());
+        } else if let Some((pointer, travel)) = state.client.held_pointer() {
+            drop(state);
+            self.0.start_layer_move(travel, pointer);
         }
     }
 
@@ -2623,7 +2768,7 @@ mod layer_shell_size_tests {
         let connection = Connection::from_socket(client).unwrap();
         let surface =
             zwlr_layer_surface_v1::ZwlrLayerSurfaceV1::inert(connection.backend().downgrade());
-        WaylandLayerSurfaceState::new(surface, Anchor::all(), requested)
+        WaylandLayerSurfaceState::new(surface, Anchor::all(), [0; 4], requested)
     }
 
     #[test]
