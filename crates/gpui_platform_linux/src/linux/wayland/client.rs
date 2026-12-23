@@ -2,9 +2,10 @@ use std::{
     cell::{RefCell, RefMut},
     fs::File,
     hash::Hash,
+    io::Write as _,
     ops::Range,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
+        fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -111,12 +112,12 @@ use crate::linux::{
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
-    FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    FileDragPaths, FileDragPicture, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
+    Point, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -556,6 +557,81 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    _icon: Option<DragIcon>,
+}
+
+/// The picture at the pointer during a drag. It goes away when this is dropped.
+struct DragIcon {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    viewport: Option<wp_viewport::WpViewport>,
+}
+
+impl DragIcon {
+    fn show(
+        globals: &Globals,
+        surface: wl_surface::WlSurface,
+        picture: &FileDragPicture,
+    ) -> anyhow::Result<Self> {
+        let size = picture.image.size();
+        let (width, height) = (size.width.0, size.height.0);
+        let mut pixels = picture.image.as_bytes().to_vec();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = (u16::from(*channel) * alpha / 255) as u8;
+            }
+        }
+        let file = memory_file(&pixels)?;
+        let length = i32::try_from(pixels.len()).context("the picture is too large")?;
+        let pool = globals
+            .shm
+            .create_pool(file.as_fd(), length, &globals.qh, ());
+        let format = wl_shm::Format::Argb8888;
+        let buffer = pool.create_buffer(0, width, height, width * 4, format, &globals.qh, ());
+        pool.destroy();
+
+        let viewport = globals.viewporter.as_ref().map(|viewporter| {
+            let viewport = viewporter.get_viewport(&surface, &globals.qh, ());
+            let shown = picture
+                .size
+                .map(|side| (f32::from(side).round() as i32).max(1));
+            viewport.set_destination(shown.width, shown.height);
+            viewport
+        });
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+        Ok(Self {
+            surface,
+            buffer,
+            viewport,
+        })
+    }
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        self.surface.destroy();
+        self.buffer.destroy();
+    }
+}
+
+/// A file in memory with these bytes, to share with the compositor.
+fn memory_file(bytes: &[u8]) -> anyhow::Result<File> {
+    // SAFETY: the name ends with a zero, and the descriptor is new and only owned here.
+    let mut file = unsafe {
+        let descriptor = libc::memfd_create(c"gpui-drag-icon".as_ptr(), libc::MFD_CLOEXEC);
+        if descriptor < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        File::from_raw_fd(descriptor)
+    };
+    file.write_all(bytes)?;
+    Ok(file)
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -744,9 +820,23 @@ impl WaylandClientStatePtr {
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         // Copying only: a file manager would otherwise move the file away.
         source.set_actions(DndAction::Copy);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = paths.picture().map(|picture| {
+            let surface = state
+                .globals
+                .compositor
+                .create_surface(&state.globals.qh, ());
+            (surface, picture)
+        });
+        let icon_surface = icon.as_ref().map(|(surface, _)| surface);
+        data_device.start_drag(Some(&source), surface, icon_surface, serial.as_raw());
+        let icon = icon.and_then(|(surface, picture)| {
+            DragIcon::show(&state.globals, surface, picture)
+                .inspect_err(|error| log::warn!("no picture for the dragged files: {error:#}"))
+                .ok()
+        });
 
         state.external_drag = Some(ExternalDrag {
+            _icon: icon,
             source,
             bytes: uri_list.into_bytes(),
             window,
@@ -3403,7 +3493,7 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs::OpenOptions, io::Write as _};
+    use std::{cell::Cell, fs::OpenOptions};
 
     use super::*;
 

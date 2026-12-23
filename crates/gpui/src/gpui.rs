@@ -167,10 +167,10 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
-pub use elements::surface;
 #[cfg(target_os = "windows")]
 pub use elements::D3D11Surface;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
+pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
 pub use elements::{
@@ -234,12 +234,12 @@ pub struct GroupStyle {
 
 pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
-    KeyboardButton, KeyboardClickEvent, LongPressEvent, ModifiersChangedEvent, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseEvent, MouseExitEvent, MouseMoveEvent,
-    MousePressureEvent, MouseUpEvent, NavigationDirection, PinchEvent, PlatformInput,
-    PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchClickEvent, TouchDragEvent,
-    TouchEvent, TouchId, TouchPhase,
+    FileDragPaths, FileDragPicture, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent,
+    KeyEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LongPressEvent,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseEvent,
+    MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent, NavigationDirection,
+    PinchEvent, PlatformInput, PressureStage, ScrollDelta, ScrollEvent, ScrollSource,
+    TouchClickEvent, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
 };
 pub use keymap::{
     BindingIndex, ContextEntry, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex,

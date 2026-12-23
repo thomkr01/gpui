@@ -1,6 +1,9 @@
-use crate::{Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, point, seal::Sealed};
+use crate::{
+    BgraImage, Bounds, Capslock, Instant, Keystroke, Modifiers, Pixels, Point, Size, point,
+    seal::Sealed,
+};
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {
@@ -841,7 +844,21 @@ pub enum ExternalDragPayload {
 /// Paths handed to the platform for a native file drag. Directory metadata is
 /// provided by the caller to avoid querying it when the platform drag starts.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
-pub struct FileDragPaths(SmallVec<[(PathBuf, bool); 2]>);
+pub struct FileDragPaths {
+    entries: SmallVec<[(PathBuf, bool); 2]>,
+    picture: Option<FileDragPicture>,
+}
+
+/// What the platform shows at the pointer while files are dragged outside the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileDragPicture {
+    /// The picture. Its top left corner is at the pointer.
+    pub image: Arc<BgraImage>,
+    /// How large it is shown.
+    pub size: Size<Pixels>,
+}
+
+impl Eq for FileDragPicture {}
 
 impl FileDragPaths {
     /// Creates a native file-drag payload from paths paired with whether each path is a directory.
@@ -850,28 +867,41 @@ impl FileDragPaths {
     /// application receiving the drop would resolve them against its own. Paths that can't be
     /// resolved, such as empty ones, are left out.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Self {
-        Self(
-            entries
-                .into_iter()
-                .filter_map(|(path, is_directory)| {
-                    if path.is_absolute() {
-                        return Some((path, is_directory));
+        let entries = entries
+            .into_iter()
+            .filter_map(|(path, is_directory)| {
+                if path.is_absolute() {
+                    return Some((path, is_directory));
+                }
+                match std::path::absolute(&path) {
+                    Ok(path) => Some((path, is_directory)),
+                    Err(error) => {
+                        log::warn!("left out file drag path {path:?}: {error}");
+                        None
                     }
-                    match std::path::absolute(&path) {
-                        Ok(path) => Some((path, is_directory)),
-                        Err(error) => {
-                            log::warn!("left out file drag path {path:?}: {error}");
-                            None
-                        }
-                    }
-                })
-                .collect(),
-        )
+                }
+            })
+            .collect();
+        Self {
+            entries,
+            picture: None,
+        }
+    }
+
+    /// Shows this picture at the pointer. Only Wayland does so; other platforms ignore it.
+    pub fn with_picture(mut self, picture: FileDragPicture) -> Self {
+        self.picture = Some(picture);
+        self
+    }
+
+    /// The picture to show at the pointer.
+    pub fn picture(&self) -> Option<&FileDragPicture> {
+        self.picture.as_ref()
     }
 
     /// The dragged paths, each paired with whether it is a directory. Every path is absolute.
     pub fn entries(&self) -> &[(PathBuf, bool)] {
-        &self.0
+        &self.entries
     }
 }
 
