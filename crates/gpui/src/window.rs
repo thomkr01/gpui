@@ -3455,6 +3455,26 @@ impl Window {
             .set_background_appearance(background_appearance);
     }
 
+    /// Calls `act` with the renderer of this window. Returns `None`, without calling it, on
+    /// platforms that give no access to it. The platform crate documents the type.
+    pub fn with_renderer<R>(&self, act: impl FnOnce(&mut dyn Any) -> R) -> Option<R> {
+        let (mut act, mut result) = (Some(act), None);
+        self.platform_window.with_renderer(&mut |renderer| {
+            if let Some(act) = act.take() {
+                result = Some(act(renderer));
+            }
+        });
+        result
+    }
+
+    /// Requests that the last drawn frame is presented again, without drawing the views. Use it
+    /// when something changed that the renderer adds to the frame.
+    pub fn request_presentation(&self) {
+        self.needs_present.set(true);
+        self.platform_window.schedule_frame();
+        self.invalidator.wake_platform();
+    }
+
     /// Mark the window as dirty at the platform level.
     #[cfg(target_os = "macos")]
     pub fn set_window_edited(&mut self, edited: bool) {

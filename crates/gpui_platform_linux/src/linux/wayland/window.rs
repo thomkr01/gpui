@@ -2098,6 +2098,12 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().background_appearance
     }
 
+    fn with_renderer(&self, act: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        if let Some(renderer) = &mut self.borrow_mut().renderer {
+            act(renderer);
+        }
+    }
+
     fn is_subpixel_rendering_supported(&self) -> bool {
         let client = self.borrow().client.get_client();
         let state = client.borrow();

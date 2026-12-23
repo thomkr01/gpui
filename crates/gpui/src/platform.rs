@@ -1435,6 +1435,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    /// Calls `act` with the renderer of this window, if the platform gives access to it.
+    /// Platforms that do document its type.
+    fn with_renderer(&self, _act: &mut dyn FnMut(&mut dyn std::any::Any)) {}
     fn get_title(&self) -> String {
         String::new()
     }

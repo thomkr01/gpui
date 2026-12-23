@@ -1758,6 +1758,12 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().background_appearance
     }
 
+    fn with_renderer(&self, act: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        if let Some(renderer) = &mut self.0.state.borrow_mut().renderer {
+            act(renderer);
+        }
+    }
+
     fn is_subpixel_rendering_supported(&self) -> bool {
         self.0
             .state
