@@ -1738,6 +1738,7 @@ impl X11Client {
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
+        let fullscreen = matches!(params.window_bounds, gpui::WindowBounds::Fullscreen(_));
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -1783,6 +1784,9 @@ impl X11Client {
         };
 
         state.windows.insert(x_window, window_ref);
+        if fullscreen {
+            window.toggle_fullscreen();
+        }
         Ok(Box::new(window))
     }
 

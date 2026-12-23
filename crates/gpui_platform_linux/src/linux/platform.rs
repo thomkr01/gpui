@@ -772,8 +772,8 @@ impl Platform for LinuxPlatform {
         let window = self.connection.borrow().open_window(handle, options)?;
         match window_bounds {
             gpui::WindowBounds::Maximized(_) => window.zoom(),
-            gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
-            gpui::WindowBounds::Windowed(_) => {}
+            // The clients ask for it themselves, so that they can name the display.
+            gpui::WindowBounds::Fullscreen(_) | gpui::WindowBounds::Windowed(_) => {}
         }
         Ok(window)
     }

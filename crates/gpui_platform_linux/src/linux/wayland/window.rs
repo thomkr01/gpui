@@ -276,6 +276,12 @@ impl WaylandSurfaceState {
             toplevel.set_app_id(app_id.clone());
         }
 
+        // Before the first commit, or the compositor places the window on an output of its own
+        // choice and keeps it there.
+        if matches!(params.window_bounds, WindowBounds::Fullscreen(_)) {
+            toplevel.set_fullscreen(target_output.as_ref());
+        }
+
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
