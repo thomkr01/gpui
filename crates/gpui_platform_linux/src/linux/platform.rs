@@ -467,12 +467,14 @@ impl LinuxPlatform {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut connection = self.above_wayland.borrow_mut();
         if connection.is_none() {
-            *connection = Some(crate::linux::X11Connection::attach(
+            let new = crate::linux::X11Connection::attach(
                 self.loop_handle.clone(),
                 self.common.clone(),
                 &environment,
                 &outputs,
-            )?);
+            )?;
+            new.only_above_wayland();
+            *connection = Some(new);
         }
         connection
             .as_ref()
@@ -483,6 +485,15 @@ impl LinuxPlatform {
     /// Runs between event-loop iterations, as [`Self::apply_pending_mode`] does.
     #[cfg(all(feature = "wayland", feature = "x11"))]
     fn leave_unused_x11(&self) {
+        // (Out of the cell first: closing its windows calls back into the platform.)
+        let lost = self
+            .above_wayland
+            .borrow_mut()
+            .take_if(|connection| connection.is_lost());
+        if let Some(lost) = lost {
+            lost.close_windows();
+            drop(lost);
+        }
         let is_unused = self
             .above_wayland
             .borrow()

@@ -246,6 +246,9 @@ pub(crate) struct X11ClientState {
 
     pub(crate) supports_xinput_gestures: bool,
 
+    #[cfg(feature = "wayland")]
+    server: Server,
+
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
@@ -337,6 +340,18 @@ impl X11ClientStatePtr {
         state.ximc = Some(ximc);
         state.xim_handler = Some(xim_handler);
     }
+}
+
+/// What the X server is to the app.
+#[cfg(feature = "wayland")]
+#[derive(Clone, Copy, PartialEq)]
+enum Server {
+    /// The desktop. The app ends with it.
+    Desktop,
+    /// It only shows windows above a Wayland desktop.
+    AboveWayland,
+    /// It was that, and has ended.
+    Lost,
 }
 
 /// A connection to an X server.
@@ -592,6 +607,8 @@ impl X11Connection {
                 pointer_device_states,
 
                 supports_xinput_gestures,
+                #[cfg(feature = "wayland")]
+                server: Server::Desktop,
 
                 clipboard,
                 clipboard_item: None,
@@ -632,7 +649,16 @@ impl X11Client {
                     let xcb_connection = xcb_connection.clone();
                     move |_readiness, _, _| {
                         if let Some(client) = this.get_client() {
-                            client.process_x11_events(&xcb_connection)?;
+                            let processed = client.process_x11_events(&xcb_connection);
+                            #[cfg(feature = "wayland")]
+                            if let Err(error) = &processed
+                                && client.0.borrow().server != Server::Desktop
+                            {
+                                log::error!("the X server above Wayland ended: {error}");
+                                client.0.borrow_mut().server = Server::Lost;
+                                return Ok(calloop::PostAction::Disable);
+                            }
+                            processed?;
                         }
                         Ok(calloop::PostAction::Continue)
                     }
@@ -698,6 +724,32 @@ impl X11Client {
 
     pub(crate) fn has_windows(&self) -> bool {
         !self.0.borrow().windows.is_empty()
+    }
+
+    /// The app goes on when this X server ends.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn only_above_wayland(&self) {
+        self.0.borrow_mut().server = Server::AboveWayland;
+    }
+
+    #[cfg(feature = "wayland")]
+    pub(crate) fn is_lost(&self) -> bool {
+        self.0.borrow().server == Server::Lost
+    }
+
+    /// Tells the app that its windows here are closed.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn close_windows(&self) {
+        let windows: Vec<_> = self
+            .0
+            .borrow()
+            .windows
+            .values()
+            .map(|window| window.window.clone())
+            .collect();
+        for window in windows {
+            window.close();
+        }
     }
 
     /// Whether the graphics device is there. It stays a moment after the last window.
