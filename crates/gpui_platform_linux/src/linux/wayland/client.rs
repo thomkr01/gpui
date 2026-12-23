@@ -1335,6 +1335,20 @@ impl WaylandConnection {
         self.0.borrow().globals.layer_shell.is_some()
     }
 
+    /// The outputs, for the scale of windows of the X server.
+    #[cfg(feature = "x11")]
+    pub(crate) fn outputs_below(&self) -> Vec<crate::linux::OutputBelow> {
+        let state = self.0.borrow();
+        let outputs = state.outputs.values().filter_map(|output| {
+            Some(crate::linux::OutputBelow {
+                name: output.name.clone()?,
+                longer_side: output.bounds.size.width.max(output.bounds.size.height).0,
+                scale: output.scale,
+            })
+        });
+        outputs.collect()
+    }
+
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
         self.0.borrow().graphical_environment.clone()
     }

@@ -436,6 +436,7 @@ impl LinuxPlatform {
                 loop_handle,
                 common,
                 environment,
+                &[],
             )?)),
         }
     }
@@ -443,7 +444,9 @@ impl LinuxPlatform {
     /// The X server to open a window on that has to be above the others, when this is Wayland and
     /// the compositor has no layers for that.
     #[cfg(all(feature = "wayland", feature = "x11"))]
-    fn environment_above_wayland(&self) -> Option<GraphicalEnvironment> {
+    fn environment_above_wayland(
+        &self,
+    ) -> Option<(GraphicalEnvironment, Vec<crate::linux::OutputBelow>)> {
         let DisplayConnection::Wayland(connection) = &*self.connection.borrow() else {
             return None;
         };
@@ -452,13 +455,13 @@ impl LinuxPlatform {
             .x11_display
             .as_ref()
             .is_some_and(|display| !display.is_empty());
-        (has_x11 && !connection.has_layers()).then_some(environment)
+        (has_x11 && !connection.has_layers()).then(|| (environment, connection.outputs_below()))
     }
 
     #[cfg(all(feature = "wayland", feature = "x11"))]
     fn open_above_wayland(
         &self,
-        environment: &GraphicalEnvironment,
+        (environment, outputs): (GraphicalEnvironment, Vec<crate::linux::OutputBelow>),
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
@@ -467,7 +470,8 @@ impl LinuxPlatform {
             *connection = Some(crate::linux::X11Connection::attach(
                 self.loop_handle.clone(),
                 self.common.clone(),
-                environment,
+                &environment,
+                &outputs,
             )?);
         }
         connection
@@ -849,9 +853,9 @@ impl Platform for LinuxPlatform {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         #[cfg(all(feature = "wayland", feature = "x11"))]
         if options.kind == gpui::WindowKind::PopUp
-            && let Some(environment) = self.environment_above_wayland()
+            && let Some(above) = self.environment_above_wayland()
         {
-            return self.open_above_wayland(&environment, handle, options);
+            return self.open_above_wayland(above, handle, options);
         }
         let window_bounds = options.window_bounds;
         let window = self.connection.borrow().open_window(handle, options)?;

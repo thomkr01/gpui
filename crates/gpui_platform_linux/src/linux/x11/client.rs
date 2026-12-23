@@ -392,6 +392,7 @@ impl X11Connection {
         handle: LoopHandle<'static, ()>,
         common: Rc<RefCell<LinuxCommon>>,
         environment: &GraphicalEnvironment,
+        outputs: &[OutputBelow],
     ) -> anyhow::Result<Self> {
         let display = environment
             .x11_display
@@ -515,7 +516,8 @@ impl X11Connection {
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
-        let scale_factor = get_scale_factor(&xcb_connection, &resource_database, x_root_index);
+        let scale_factor =
+            get_scale_factor(&xcb_connection, &resource_database, x_root_index, outputs);
         let cursor_handle = cursor::Handle::new(&xcb_connection, x_root_index, &resource_database)
             .context("Failed to initialize cursor theme handler")?
             .reply()
@@ -2681,6 +2683,7 @@ fn get_scale_factor(
     connection: &XCBConnection,
     resource_database: &Database,
     screen_index: usize,
+    outputs: &[OutputBelow],
 ) -> f32 {
     let env_dpi = std::env::var(GPUI_X11_SCALE_FACTOR_ENV)
         .ok()
@@ -2743,6 +2746,11 @@ fn get_scale_factor(
         return scale;
     }
 
+    if let Some(scale) = get_scale_factor_above_wayland(connection, screen_index, outputs) {
+        log::info!("Using scale factor of the Wayland outputs: {}", scale);
+        return scale;
+    }
+
     if let Some(scale) = get_randr_scale_factor(connection, screen_index) {
         log::info!("Using RandR scale factor: {}", scale);
         return scale;
@@ -2750,6 +2758,45 @@ fn get_scale_factor(
 
     log::info!("Using default scale factor: 1.0");
     1.0
+}
+
+/// A Wayland output that the X server shows as a monitor of the same name.
+pub(crate) struct OutputBelow {
+    pub(crate) name: String,
+    /// Its longer side, in its own pixels.
+    pub(crate) longer_side: i32,
+    /// Its scale, rounded up.
+    pub(crate) scale: i32,
+}
+
+/// A compositor lets X11 clients draw for the largest scale, and then its monitors have at least as
+/// many pixels as the outputs. Or it enlarges what they draw for a scale of 1, and they have fewer.
+fn get_scale_factor_above_wayland(
+    connection: &XCBConnection,
+    screen_index: usize,
+    outputs: &[OutputBelow],
+) -> Option<f32> {
+    let largest = outputs.iter().max_by_key(|output| output.scale)?;
+    if largest.scale <= 1 {
+        return Some(1.0);
+    }
+    let root = connection.setup().roots.get(screen_index)?.root;
+    let monitors = connection
+        .randr_get_monitors(root, true)
+        .ok()?
+        .reply()
+        .ok()?;
+    monitors.monitors.into_iter().find_map(|monitor| {
+        let name = connection.get_atom_name(monitor.name).ok()?.reply().ok()?;
+        let longer_side = i32::from(monitor.width.max(monitor.height));
+        (name.name == largest.name.as_bytes()).then(|| {
+            if longer_side >= largest.longer_side {
+                largest.scale as f32
+            } else {
+                1.0
+            }
+        })
+    })
 }
 
 fn get_randr_scale_factor(connection: &XCBConnection, screen_index: usize) -> Option<f32> {
