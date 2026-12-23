@@ -1576,6 +1576,11 @@ impl PlatformWindow for WindowsWindow {
         self.inner.hwnd
     }
 
+    #[cfg(feature = "d3d11")]
+    fn d3d11_device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        self.state.renderer.borrow().d3d11_device()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs()
     }

@@ -1669,6 +1669,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(target_os = "windows")]
     fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND;
 
+    /// See [`crate::Window::d3d11_device`].
+    #[cfg(target_os = "windows")]
+    fn d3d11_device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        None
+    }
+
     // endregion: Windows
 
     // region: Linux and FreeBSD

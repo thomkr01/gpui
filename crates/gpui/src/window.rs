@@ -5907,6 +5907,25 @@ impl Window {
         });
     }
 
+    /// Paint a surface into the scene for the next frame at the current z-index.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "windows")]
+    pub fn paint_surface(&mut self, bounds: Bounds<Pixels>, surface: Arc<crate::D3D11Surface>) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.rendered_frame.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            surface,
+        });
+    }
+
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
     /// layout is being requested, along with the layout ids of any children. This method is called during
     /// calls to the [`Element::request_layout`] trait method and enables any element to participate in layout.
@@ -7797,6 +7816,17 @@ impl Window {
     /// Currently returns None on Mac and Windows.
     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.platform_window.gpu_specs()
+    }
+
+    /// The Direct3D 11 device that draws this window. A [`crate::D3D11Surface`] needs a texture of
+    /// this device.
+    ///
+    /// Returns `None` while the device is released because no window is shown. The device can be
+    /// replaced, for example after a driver update. Whoever uses its immediate context, or lets
+    /// Media Foundation use it, must first turn on `ID3D11Multithread` protection.
+    #[cfg(target_os = "windows")]
+    pub fn d3d11_device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        self.platform_window.d3d11_device()
     }
 
     /// Performs the platform's titlebar double-click action where supported.

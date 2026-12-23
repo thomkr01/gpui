@@ -1425,3 +1425,99 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Surfaces
+**
+** A video picture (NV12) gets its colors and its size on the screen in textures of its own, which are
+** then drawn like polychrome sprites. A smaller picture is made in two passes, first across and then
+** down, with the Catmull-Rom filter over every pixel that it covers.
+**
+*/
+
+cbuffer SurfaceParams: register(b2) {
+    // Red, green and blue are these times (y, u, v, 1).
+    float4 surface_colors[3];
+    // The part of the texture that is shown.
+    int2 surface_origin;
+    int2 surface_from;
+    // The size it gets.
+    int2 surface_to;
+    int2 surface_pad;
+};
+
+Texture2D<float> t_surface_luma: register(t0);
+Texture2D<float2> t_surface_chroma: register(t1);
+
+float4 surface_vertex(uint vertex_id) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    return float4(unit_vertex * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+float4 surface_across_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return surface_vertex(vertex_id);
+}
+
+float4 surface_down_vertex(uint vertex_id: SV_VertexID): SV_Position {
+    return surface_vertex(vertex_id);
+}
+
+float3 surface_color(int2 position) {
+    int2 pixel = surface_origin + position;
+    float y = t_surface_luma.Load(int3(pixel, 0));
+
+    // A chroma texel lies on the left one of its two columns, and between its two rows.
+    float2 size;
+    t_surface_chroma.GetDimensions(size.x, size.y);
+    float2 chroma = float2(pixel) * 0.5 + float2(0.5, 0.25);
+    float2 first = floor(float2(surface_origin) * 0.5) + 0.5;
+    float2 last = ceil(float2(surface_origin + surface_from) * 0.5) - 0.5;
+    float2 uv = t_surface_chroma.SampleLevel(s_sprite, clamp(chroma, first, last) / size, 0);
+
+    float4 yuv = float4(y, uv, 1.0);
+    return saturate(float3(
+        dot(surface_colors[0], yuv), dot(surface_colors[1], yuv), dot(surface_colors[2], yuv)));
+}
+
+float catmull_rom(float x) {
+    x = abs(x);
+    if (x < 1.0) {
+        return (1.5 * x - 2.5) * x * x + 1.0;
+    }
+    return x < 2.0 ? ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 : 0.0;
+}
+
+// The first and last pixel that count for one made `scale` times smaller. `center` is in their units.
+int2 surface_reach(float center, float scale, int count) {
+    float reach = 2.0 * scale;
+    return int2(
+        max(int(ceil(center - reach - 0.5)), 0), min(int(floor(center + reach - 0.5)), count - 1));
+}
+
+float4 surface_across_fragment(float4 position: SV_Position): SV_Target {
+    int row = int(position.y);
+    if (surface_from.x == surface_to.x) {
+        return float4(surface_color(int2(int(position.x), row)), 1.0);
+    }
+    float scale = float(surface_from.x) / float(surface_to.x);
+    float center = position.x * scale;
+    int2 reach = surface_reach(center, scale, surface_from.x);
+    float4 sum = 0.0;
+    [loop] for (int x = reach.x; x <= reach.y; x++) {
+        sum += float4(surface_color(int2(x, row)), 1.0) * catmull_rom((x + 0.5 - center) / scale);
+    }
+    return float4(sum.rgb / sum.a, 1.0);
+}
+
+float4 surface_down_fragment(float4 position: SV_Position): SV_Target {
+    int column = int(position.x);
+    float scale = float(surface_from.y) / float(surface_to.y);
+    float center = position.y * scale;
+    int2 reach = surface_reach(center, scale, surface_from.y);
+    float4 sum = 0.0;
+    [loop] for (int y = reach.x; y <= reach.y; y++) {
+        sum += float4(t_sprite.Load(int3(column, y, 0)).rgb, 1.0) * catmull_rom((y + 0.5 - center) / scale);
+    }
+    return float4(saturate(sum.rgb / sum.a), 1.0);
+}

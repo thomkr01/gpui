@@ -4,6 +4,7 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+mod directx_surfaces;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
 

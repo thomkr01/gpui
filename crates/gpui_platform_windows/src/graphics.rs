@@ -180,6 +180,18 @@ impl GraphicsRenderer {
         }
     }
 
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn d3d11_device(
+        &self,
+    ) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        match self {
+            Self::D3D11(renderer) => renderer.device(),
+            Self::Released(_) => None,
+            #[cfg(test)]
+            Self::Unrendered => None,
+        }
+    }
+
     pub(crate) fn gpu_specs(&self) -> Option<GpuSpecs> {
         match *self {
             #[cfg(feature = "d3d11")]

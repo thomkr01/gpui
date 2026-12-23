@@ -69,6 +69,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::directx_surfaces::DirectXSurfaces;
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -106,6 +107,7 @@ pub struct D3D11Renderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    surfaces: DirectXSurfaces,
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
@@ -199,6 +201,8 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    /// Surfaces are drawn as sprites, each from a texture of its own.
+    surfaces: PipelineState<PolychromeSprite>,
 }
 
 struct DirectXGlobalElements {
@@ -344,6 +348,7 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
+            surfaces: DirectXSurfaces::default(),
             direct_composition,
             font_rendering_params,
             invalidate_devices,
@@ -354,10 +359,12 @@ impl D3D11Renderer {
     }
 
     /// Empties the atlas and returns what is needed to create the renderer again.
-    /// The atlas itself stays, because the window keeps a reference to it. Drop
-    /// this renderer to free the rest and let go of the devices.
+    /// The atlas itself stays, because the window keeps a reference to it. The last
+    /// scene stays too, so its surfaces let go of their textures. Drop this renderer
+    /// to free the rest and let go of the devices.
     pub fn release(&self) -> ReleasedRenderer {
         self.atlas.release();
+        self.surfaces.release_sources();
         ReleasedRenderer {
             target: self.target,
             atlas: self.atlas.clone(),
@@ -372,6 +379,11 @@ impl D3D11Renderer {
     /// Returns the atlas used to store sprites for this renderer.
     pub fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    /// The device this renderer draws with.
+    pub fn device(&self) -> Option<ID3D11Device> {
+        self.devices.as_ref().map(|devices| devices.device.clone())
     }
 
     #[cfg(feature = "bench-support")]
@@ -503,6 +515,7 @@ impl D3D11Renderer {
         }
 
         self.resources.take();
+        self.surfaces = DirectXSurfaces::default();
         self.direct_composition.take();
         self.devices.take();
 
@@ -565,6 +578,13 @@ impl D3D11Renderer {
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        // It draws into textures of its own, so `pre_draw` has to come after it.
+        self.surfaces.prepare(
+            self.devices.as_ref().context("devices missing")?,
+            &self.globals.rasterizer,
+            &self.globals.sampler,
+            &scene.surfaces,
+        );
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
@@ -624,7 +644,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces, range),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -901,6 +921,19 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.surfaces.is_empty() {
+            let sprites: Vec<_> = scene
+                .surfaces
+                .iter()
+                .map(|surface| self.surfaces.sprite(surface))
+                .collect();
+            self.pipelines.surfaces.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &sprites,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -1046,9 +1079,23 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], range: Range<usize>) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        for index in range {
+            let Some(texture_view) = self.surfaces.view(&surfaces[index]) else {
+                continue;
+            };
+            self.pipelines.surfaces.draw_range_with_texture(
+                &devices.device_context,
+                slice::from_ref(texture_view),
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                index as u32,
+                1,
+            )?;
         }
         Ok(())
     }
@@ -1219,6 +1266,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::PolychromeSprite,
+            1,
+            create_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1232,6 +1286,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1853,7 +1908,10 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
 }
 
 #[inline]
-fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11VertexShader> {
+pub(crate) fn create_vertex_shader(
+    device: &ID3D11Device,
+    bytes: &[u8],
+) -> Result<ID3D11VertexShader> {
     unsafe {
         let mut shader = None;
         device.CreateVertexShader(bytes, None, Some(&mut shader))?;
@@ -1862,7 +1920,10 @@ fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11Ver
 }
 
 #[inline]
-fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11PixelShader> {
+pub(crate) fn create_fragment_shader(
+    device: &ID3D11Device,
+    bytes: &[u8],
+) -> Result<ID3D11PixelShader> {
     unsafe {
         let mut shader = None;
         device.CreatePixelShader(bytes, None, Some(&mut shader))?;
@@ -1871,7 +1932,7 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
 }
 
 #[inline]
-fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
+pub(crate) fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
     const { assert!(std::mem::size_of::<T>() != 0 && std::mem::size_of::<T>().is_multiple_of(16)) };
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: std::mem::size_of::<T>() as u32,
@@ -1921,7 +1982,7 @@ fn create_buffer_view(
 }
 
 #[inline]
-fn update_buffer<T>(
+pub(crate) fn update_buffer<T>(
     device_context: &ID3D11DeviceContext,
     buffer: &ID3D11Buffer,
     data: &[T],
@@ -1996,6 +2057,8 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        SurfaceAcross,
+        SurfaceDown,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2039,6 +2102,16 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::SurfaceAcross, ShaderStage::Vertex) => {
+                compiled_shader!("surface_across_vs")
+            }
+            (ShaderModule::SurfaceAcross, ShaderStage::Fragment) => {
+                compiled_shader!("surface_across_ps")
+            }
+            (ShaderModule::SurfaceDown, ShaderStage::Vertex) => compiled_shader!("surface_down_vs"),
+            (ShaderModule::SurfaceDown, ShaderStage::Fragment) => {
+                compiled_shader!("surface_down_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
