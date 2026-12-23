@@ -1329,6 +1329,12 @@ impl WaylandConnection {
         !self.0.borrow().windows.is_empty()
     }
 
+    /// Whether a client can put a window above all others.
+    #[cfg(feature = "x11")]
+    pub(crate) fn has_layers(&self) -> bool {
+        self.0.borrow().globals.layer_shell.is_some()
+    }
+
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
         self.0.borrow().graphical_environment.clone()
     }

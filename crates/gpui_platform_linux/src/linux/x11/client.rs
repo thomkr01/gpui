@@ -698,6 +698,12 @@ impl X11Client {
         !self.0.borrow().windows.is_empty()
     }
 
+    /// Whether the graphics device is there. It stays a moment after the last window.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn has_graphics(&self) -> bool {
+        self.0.borrow().gpu_context.borrow().is_some()
+    }
+
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
         self.0.borrow().graphical_environment.clone()
     }

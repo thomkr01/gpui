@@ -3333,6 +3333,10 @@ pub enum WindowKind {
 
     /// A window that appears above all other windows, usually used for alerts or popups
     /// use sparingly!
+    ///
+    /// On a Wayland compositor without the layer shell, such as GNOME's, it is a window of the X
+    /// server when there is one, because Wayland has no other way. Its bounds are then those of
+    /// X11, not those of [`App::displays`].
     PopUp,
 
     /// A parent-anchored, platform-native popup window for menus, comboboxes, context menus and

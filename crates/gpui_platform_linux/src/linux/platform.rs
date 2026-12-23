@@ -289,6 +289,10 @@ pub(crate) struct LinuxPlatform {
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
     connection: RefCell<DisplayConnection>,
+    /// For [`WindowKind::PopUp`] on a Wayland compositor that lets no client put a window above
+    /// others, as GNOME's: its X server does. Connected while such a window is open.
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    above_wayland: RefCell<Option<crate::linux::X11Connection>>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
@@ -335,6 +339,8 @@ impl LinuxPlatform {
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
             connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            #[cfg(all(feature = "wayland", feature = "x11"))]
+            above_wayland: RefCell::new(None),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
@@ -434,6 +440,56 @@ impl LinuxPlatform {
         }
     }
 
+    /// The X server to open a window on that has to be above the others, when this is Wayland and
+    /// the compositor has no layers for that.
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    fn environment_above_wayland(&self) -> Option<GraphicalEnvironment> {
+        let DisplayConnection::Wayland(connection) = &*self.connection.borrow() else {
+            return None;
+        };
+        let environment = connection.graphical_environment();
+        let has_x11 = environment
+            .x11_display
+            .as_ref()
+            .is_some_and(|display| !display.is_empty());
+        (has_x11 && !connection.has_layers()).then_some(environment)
+    }
+
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    fn open_above_wayland(
+        &self,
+        environment: &GraphicalEnvironment,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        let mut connection = self.above_wayland.borrow_mut();
+        if connection.is_none() {
+            *connection = Some(crate::linux::X11Connection::attach(
+                self.loop_handle.clone(),
+                self.common.clone(),
+                environment,
+            )?);
+        }
+        connection
+            .as_ref()
+            .context("the X server is connected")?
+            .open_window(handle, options)
+    }
+
+    /// Runs between event-loop iterations, as [`Self::apply_pending_mode`] does.
+    #[cfg(all(feature = "wayland", feature = "x11"))]
+    fn leave_unused_x11(&self) {
+        let is_unused = self
+            .above_wayland
+            .borrow()
+            .as_ref()
+            .is_some_and(|connection| !connection.has_windows() && !connection.has_graphics());
+        if is_unused {
+            let unused = self.above_wayland.take();
+            drop(unused);
+        }
+    }
+
     /// Installs `connection`, then drops the previous one outside the borrow, since dropping a
     /// connection can call back into the platform.
     fn replace_connection(&self, connection: DisplayConnection) {
@@ -475,7 +531,15 @@ impl LinuxPlatform {
             return;
         };
         // `request_mode` rejects open windows, but one can be opened before this runs.
-        let result = if self.connection.borrow().has_windows() {
+        #[cfg(all(feature = "wayland", feature = "x11"))]
+        let has_windows_above = self
+            .above_wayland
+            .borrow()
+            .as_ref()
+            .is_some_and(|connection| connection.has_windows());
+        #[cfg(not(all(feature = "wayland", feature = "x11")))]
+        let has_windows_above = false;
+        let result = if has_windows_above || self.connection.borrow().has_windows() {
             Err(anyhow!("a window was opened while switching display modes"))
         } else {
             match mode {
@@ -552,6 +616,8 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
+        #[cfg(all(feature = "wayland", feature = "x11"))]
+        drop(self.above_wayland.take());
         self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
@@ -656,7 +722,11 @@ impl Platform for LinuxPlatform {
             .take()
             .expect("App is already running");
         event_loop
-            .run(None, &mut (), |_| self.apply_pending_mode())
+            .run(None, &mut (), |_| {
+                self.apply_pending_mode();
+                #[cfg(all(feature = "wayland", feature = "x11"))]
+                self.leave_unused_x11();
+            })
             .log_err();
 
         let quit = self.with_common(|common| common.callbacks.quit.take());
@@ -756,6 +826,15 @@ impl Platform for LinuxPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
+        #[cfg(all(feature = "wayland", feature = "x11"))]
+        if let Some(window) = self
+            .above_wayland
+            .borrow()
+            .as_ref()
+            .and_then(|connection| connection.active_window())
+        {
+            return Some(window);
+        }
         self.connection.borrow().active_window()
     }
 
@@ -768,6 +847,12 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        #[cfg(all(feature = "wayland", feature = "x11"))]
+        if options.kind == gpui::WindowKind::PopUp
+            && let Some(environment) = self.environment_above_wayland()
+        {
+            return self.open_above_wayland(&environment, handle, options);
+        }
         let window_bounds = options.window_bounds;
         let window = self.connection.borrow().open_window(handle, options)?;
         match window_bounds {
@@ -1003,6 +1088,11 @@ impl Platform for LinuxPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
+        // (Each connection keeps to the window of its own that the pointer is over.)
+        #[cfg(all(feature = "wayland", feature = "x11"))]
+        if let Some(connection) = &*self.above_wayland.borrow() {
+            connection.set_cursor_style(style);
+        }
         self.connection.borrow().set_cursor_style(style)
     }
 
