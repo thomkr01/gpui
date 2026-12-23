@@ -88,6 +88,7 @@ use super::{
     window::WaylandWindowStatePtr,
 };
 
+use crate::linux::released_graphics::GraphicsRelease;
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
     SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
@@ -363,6 +364,7 @@ pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
     pub(super) gpu_context: GpuContext,
+    graphics_release: GraphicsRelease,
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
@@ -836,6 +838,16 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+
+        let state = &mut *state;
+        let this = self.clone();
+        state
+            .graphics_release
+            .schedule(&state.loop_handle, &state.gpu_context, move || {
+                this.0
+                    .upgrade()
+                    .is_some_and(|client| !client.borrow().windows.is_empty())
+            });
     }
 }
 
@@ -913,6 +925,7 @@ impl Drop for WaylandConnection {
 
         let mut state = self.0.borrow_mut();
         state.windows.clear();
+        state.graphics_release.cancel(&loop_handle);
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
@@ -1081,6 +1094,7 @@ impl WaylandConnection {
             serial_tracker: SerialTracker::new(),
             globals,
             gpu_context,
+            graphics_release: GraphicsRelease::default(),
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
@@ -1357,7 +1371,7 @@ impl WaylandConnection {
         });
 
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
 
         let (window, surface_id) = WaylandWindow::new(
             handle,

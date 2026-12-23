@@ -5,6 +5,8 @@ mod keyboard;
 mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod released_graphics;
 mod system_notifications;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;

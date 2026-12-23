@@ -50,6 +50,7 @@ use super::{
     pressed_button_from_mask, xcb_flush,
 };
 
+use crate::linux::released_graphics::GraphicsRelease;
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
@@ -202,6 +203,7 @@ pub(crate) struct X11ClientState {
     pub(crate) pinch_scale: f32,
 
     pub(crate) gpu_context: GpuContext,
+    graphics_release: GraphicsRelease,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
 
     pub(crate) scale_factor: f32,
@@ -281,6 +283,15 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+
+        let state = &mut *state;
+        let this = self.clone();
+        state
+            .graphics_release
+            .schedule(&state.loop_handle, &state.gpu_context, move || {
+                this.get_client()
+                    .is_some_and(|client| !client.0.borrow().windows.is_empty())
+            });
     }
 
     pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -365,6 +376,9 @@ impl Drop for X11Connection {
         let windows = std::mem::take(&mut state.windows);
         drop(state);
         drop(windows);
+        // Closing the windows can have started it.
+        let state = &mut *self.0.0.borrow_mut();
+        state.graphics_release.cancel(&state.loop_handle);
     }
 }
 
@@ -542,6 +556,7 @@ impl X11Connection {
                 current_count: 0,
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
+                graphics_release: GraphicsRelease::default(),
                 compositor_gpu,
                 scale_factor,
 
@@ -1737,7 +1752,7 @@ impl X11Client {
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
         let fullscreen = matches!(params.window_bounds, gpui::WindowBounds::Fullscreen(_));
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
