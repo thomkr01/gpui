@@ -2733,6 +2733,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
+                    // A release somewhere else isn't told here.
+                    focused_window.layer_move_release();
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
                 }
