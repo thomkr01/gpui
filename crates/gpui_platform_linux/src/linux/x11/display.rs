@@ -1,6 +1,8 @@
 use anyhow::Context as _;
 use uuid::Uuid;
-use x11rb::{connection::Connection as _, xcb_ffi::XCBConnection};
+use x11rb::{
+    connection::Connection as _, protocol::xproto::ConnectionExt as _, xcb_ffi::XCBConnection,
+};
 
 use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, Size, px};
 
@@ -22,13 +24,16 @@ impl X11Display {
             .roots
             .get(x_screen_index)
             .with_context(|| format!("No screen found with index {x_screen_index}"))?;
+        // The setup keeps the size from when the connection was made. The root window has the
+        // current one, also after a monitor was plugged in or out.
+        let size = xcb.get_geometry(screen.root)?.reply()?;
         Ok(Self {
             x_screen_index,
             bounds: Bounds {
                 origin: Default::default(),
                 size: Size {
-                    width: px(screen.width_in_pixels as f32 / scale_factor),
-                    height: px(screen.height_in_pixels as f32 / scale_factor),
+                    width: px(size.width as f32 / scale_factor),
+                    height: px(size.height as f32 / scale_factor),
                 },
             },
             uuid: Uuid::from_bytes([0; 16]),
