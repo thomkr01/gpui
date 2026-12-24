@@ -207,6 +207,15 @@ pub(crate) struct X11ClientState {
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
 
     pub(crate) scale_factor: f32,
+    /// The Wayland outputs that `scale_factor` was read from.
+    #[cfg(feature = "wayland")]
+    outputs_below: Vec<OutputBelow>,
+    /// The monitors of the X server above Wayland, as the windows were placed on them.
+    #[cfg(feature = "wayland")]
+    monitors: Vec<Monitor>,
+    /// It has other ones, or the desktop wrote another `Xft.dpi`, since then.
+    #[cfg(feature = "wayland")]
+    server_changed: bool,
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
@@ -576,6 +585,12 @@ impl X11Connection {
                 graphics_release: GraphicsRelease::default(),
                 compositor_gpu,
                 scale_factor,
+                #[cfg(feature = "wayland")]
+                outputs_below: outputs.to_vec(),
+                #[cfg(feature = "wayland")]
+                monitors: Vec::new(),
+                #[cfg(feature = "wayland")]
+                server_changed: false,
 
                 xkb_context,
                 xcb_connection,
@@ -729,7 +744,25 @@ impl X11Client {
     /// The app goes on when this X server ends.
     #[cfg(feature = "wayland")]
     pub(crate) fn only_above_wayland(&self) {
-        self.0.borrow_mut().server = Server::AboveWayland;
+        let mut state = self.0.borrow_mut();
+        state.server = Server::AboveWayland;
+        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
+        check_reply(
+            || "X11 RandR SelectInput failed.",
+            state
+                .xcb_connection
+                .randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE),
+        )
+        .log_err();
+        check_reply(
+            || "X11 ChangeWindowAttributes failed.",
+            state.xcb_connection.change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            ),
+        )
+        .log_err();
+        state.monitors = monitors(&state.xcb_connection, root);
     }
 
     #[cfg(feature = "wayland")]
@@ -1149,6 +1182,10 @@ impl X11Client {
                     self.0.borrow_mut().xdnd_state.retrieved = true;
                 }
             }
+            #[cfg(feature = "wayland")]
+            Event::RandrScreenChangeNotify(_) => {
+                self.0.borrow_mut().server_changed = true;
+            }
             Event::ConfigureNotify(event) => {
                 let bounds = Bounds {
                     origin: Point {
@@ -1166,6 +1203,12 @@ impl X11Client {
                     .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+            }
+            #[cfg(feature = "wayland")]
+            Event::PropertyNotify(event)
+                if event.atom == u32::from(xproto::AtomEnum::RESOURCE_MANAGER) =>
+            {
+                self.0.borrow_mut().server_changed = true;
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
@@ -2813,12 +2856,81 @@ fn get_scale_factor(
 }
 
 /// A Wayland output that the X server shows as a monitor of the same name.
+#[derive(Clone, PartialEq)]
 pub(crate) struct OutputBelow {
     pub(crate) name: String,
     /// Its longer side, in its own pixels.
     pub(crate) longer_side: i32,
     /// Its scale, rounded up.
     pub(crate) scale: i32,
+}
+
+impl X11Client {
+    /// Gives the windows the scale of the Wayland outputs as they are now. The X server hears of a
+    /// change by itself, so this looks when the outputs change, and again when its monitors do or the
+    /// desktop writes another `Xft.dpi`.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn follow_outputs(&self, outputs: Vec<OutputBelow>) {
+        let (windows, before, now, scale_factor) = {
+            let mut state = self.0.borrow_mut();
+            // (A moment without any output is not a scale.)
+            let changed = state.server_changed || state.outputs_below != outputs;
+            if !changed || outputs.is_empty() || state.server != Server::AboveWayland {
+                return;
+            }
+            state.server_changed = false;
+            state.outputs_below = outputs;
+            let database = x11rb::resource_manager::new_from_default(&state.xcb_connection);
+            if let Some(database) = database.log_err() {
+                state.resource_database = database;
+            }
+            state.scale_factor = get_scale_factor(
+                &state.xcb_connection,
+                &state.resource_database,
+                state.x_root_index,
+                &state.outputs_below,
+            );
+            let windows: Vec<_> = state.windows.values().map(|w| w.window.clone()).collect();
+            let root = state.xcb_connection.setup().roots[state.x_root_index].root;
+            let now = monitors(&state.xcb_connection, root);
+            let before = std::mem::replace(&mut state.monitors, now.clone());
+            (windows, before, now, state.scale_factor)
+        };
+        for window in windows {
+            window
+                .set_scale_factor(scale_factor, &before, &now)
+                .log_err();
+        }
+    }
+}
+
+/// A monitor of an X server, in its pixels.
+#[cfg(feature = "wayland")]
+#[derive(Clone)]
+pub(crate) struct Monitor {
+    pub(crate) name: xproto::Atom,
+    pub(crate) bounds: Bounds<i32>,
+}
+
+#[cfg(feature = "wayland")]
+fn monitors(connection: &XCBConnection, root: xproto::Window) -> Vec<Monitor> {
+    let monitors = get_reply(
+        || "X11 RandR GetMonitors failed.",
+        connection.randr_get_monitors(root, true),
+    )
+    .log_err();
+    let monitors = monitors.into_iter().flat_map(|reply| reply.monitors);
+    let monitors = monitors.map(|monitor| Monitor {
+        name: monitor.name,
+        bounds: Bounds {
+            origin: point(monitor.x.into(), monitor.y.into()),
+            size: Size {
+                width: monitor.width.into(),
+                height: monitor.height.into(),
+            },
+        },
+    });
+    monitors.collect()
 }
 
 /// A compositor lets X11 clients draw for the largest scale, and then its monitors have at least as

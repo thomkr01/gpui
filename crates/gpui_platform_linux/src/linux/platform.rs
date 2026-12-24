@@ -484,6 +484,21 @@ impl LinuxPlatform {
 
     /// Runs between event-loop iterations, as [`Self::apply_pending_mode`] does.
     #[cfg(all(feature = "wayland", feature = "x11"))]
+    fn follow_outputs(&self) {
+        // (Out of the cells first: a new scale calls back into the app.)
+        let above = self.above_wayland.borrow().as_deref().cloned();
+        let Some(above) = above else {
+            return;
+        };
+        let outputs = match &*self.connection.borrow() {
+            DisplayConnection::Wayland(connection) => connection.outputs_below(),
+            _ => return,
+        };
+        above.follow_outputs(outputs);
+    }
+
+    /// Runs between event-loop iterations, as [`Self::apply_pending_mode`] does.
+    #[cfg(all(feature = "wayland", feature = "x11"))]
     fn leave_unused_x11(&self) {
         // (Out of the cell first: closing its windows calls back into the platform.)
         let lost = self
@@ -740,7 +755,10 @@ impl Platform for LinuxPlatform {
             .run(None, &mut (), |_| {
                 self.apply_pending_mode();
                 #[cfg(all(feature = "wayland", feature = "x11"))]
-                self.leave_unused_x11();
+                {
+                    self.leave_unused_x11();
+                    self.follow_outputs();
+                }
             })
             .log_err();
 

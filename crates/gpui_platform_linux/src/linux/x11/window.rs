@@ -31,6 +31,8 @@ use x11rb::{
 use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+#[cfg(feature = "wayland")]
+use crate::linux::Monitor;
 
 x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
@@ -95,6 +97,57 @@ fn query_render_extent(
         width: DevicePixels(reply.width as i32),
         height: DevicePixels(reply.height as i32),
     })
+}
+
+/// Where a window goes when it gets another size or its monitor changes. It stays in the same corner
+/// or in the middle.
+#[cfg(feature = "wayland")]
+fn origin_after(
+    window: Bounds<i32>,
+    size: Size<i32>,
+    before: &[Monitor],
+    now: &[Monitor],
+) -> Point<i32> {
+    let shown = |monitor: &&Monitor| {
+        let part = window.intersect(&monitor.bounds).size;
+        i64::from(part.width.max(0)) * i64::from(part.height.max(0))
+    };
+    let Some(before) = before.iter().max_by_key(shown) else {
+        return window.origin;
+    };
+    let same = now.iter().find(|monitor| monitor.name == before.name);
+    let Some(now) = same.or(now.first()) else {
+        return window.origin;
+    };
+    // Only its monitor went to another place, or nothing did.
+    if size == window.size && before.bounds.size == now.bounds.size {
+        return window.origin + (now.bounds.origin - before.bounds.origin);
+    }
+    // How much of the free room is before the window.
+    let along = |at: i32, length: i32, from: i32, most: i32| {
+        let free = (most - length).max(1) as f32;
+        ((at - from) as f32 / free).clamp(0.0, 1.0)
+    };
+    let (from, to) = (before.bounds, now.bounds);
+    let across = along(
+        window.origin.x,
+        window.size.width,
+        from.origin.x,
+        from.size.width,
+    );
+    let down = along(
+        window.origin.y,
+        window.size.height,
+        from.origin.y,
+        from.size.height,
+    );
+    let at = |share: f32, length: i32, from: i32, most: i32| {
+        from + (share * (most - length).max(0) as f32).round() as i32
+    };
+    Point::new(
+        at(across, size.width, to.origin.x, to.size.width),
+        at(down, size.height, to.origin.y, to.size.height),
+    )
 }
 
 // WM_NORMAL_HINTS are in device pixels, while `window_min_size` is logical.
@@ -1349,13 +1402,65 @@ impl X11WindowStatePtr {
                 self.callbacks.borrow_mut().resize.get_or_insert(fun);
             }
         } else if did_move {
-            let callback = self.callbacks.borrow_mut().moved.take();
-            if let Some(mut fun) = callback {
-                fun();
-                self.callbacks.borrow_mut().moved.get_or_insert(fun);
-            }
+            self.notify_move();
         }
 
+        Ok(())
+    }
+
+    fn notify_move(&self) {
+        let callback = self.callbacks.borrow_mut().moved.take();
+        if let Some(mut fun) = callback {
+            fun();
+            self.callbacks.borrow_mut().moved.get_or_insert(fun);
+        }
+    }
+
+    /// The window keeps its size in logical pixels, and its place on its monitor.
+    #[cfg(feature = "wayland")]
+    pub(crate) fn set_scale_factor(
+        &self,
+        scale_factor: f32,
+        before: &[Monitor],
+        now: &[Monitor],
+    ) -> anyhow::Result<()> {
+        let is_scaled = {
+            let mut state = self.state.borrow_mut();
+            let previous = state.bounds.to_device_pixels(state.scale_factor);
+            let previous = previous.map(|length| length.0);
+            let size = state.bounds.size.to_device_pixels(scale_factor);
+            let size = size.map(|length| length.0.max(1));
+            let origin = origin_after(previous, size, before, now);
+            let is_scaled = state.scale_factor != scale_factor;
+            if !is_scaled && origin == previous.origin {
+                return Ok(());
+            }
+            check_reply(
+                || "X11 ConfigureWindow failed.",
+                self.xcb.configure_window(
+                    self.x_window,
+                    &xproto::ConfigureWindowAux::new()
+                        .x(origin.x)
+                        .y(origin.y)
+                        .width(size.width as u32)
+                        .height(size.height as u32),
+                ),
+            )?;
+            state.scale_factor = scale_factor;
+            state.bounds.origin = origin.map(|at| px(at as f32 / scale_factor));
+            let screen = u64::from(state.display.id()) as usize;
+            state.display = Rc::new(X11Display::new(&self.xcb, scale_factor, screen)?);
+            let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
+            if let Some(renderer) = &mut state.renderer {
+                renderer.update_drawable_size(gpu_size);
+            }
+            is_scaled
+        };
+        if is_scaled {
+            self.notify_resize();
+        } else {
+            self.notify_move();
+        }
         Ok(())
     }
 
@@ -2249,6 +2354,42 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 mod tests {
     use super::*;
     use gpui::size;
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn a_window_keeps_its_place_when_the_scale_changes() {
+        let bounds = |x: i32, y: i32, width: i32, height: i32| Bounds {
+            origin: Point::new(x, y),
+            size: size(width, height),
+        };
+        let monitor = |name, bounds| Monitor { name, bounds };
+        let before = [
+            monitor(1, bounds(0, 0, 1600, 1000)),
+            monitor(2, bounds(1600, 0, 1600, 1000)),
+        ];
+        let now = [
+            monitor(2, bounds(2560, 0, 3200, 2000)),
+            monitor(1, bounds(0, 0, 2560, 1600)),
+        ];
+        let origin = |window, now: &[Monitor]| {
+            let origin = origin_after(window, size(400, 200), &before, now);
+            (origin.x, origin.y)
+        };
+        // In the lower right corner, in the middle, and at the top of the other monitor.
+        assert_eq!(origin(bounds(1400, 900, 200, 100), &now), (2160, 1400));
+        assert_eq!(origin(bounds(700, 450, 200, 100), &now), (1080, 700));
+        assert_eq!(origin(bounds(1600, 0, 200, 100), &now), (2560, 0));
+        // The monitors are as before, and it only gets larger.
+        assert_eq!(origin(bounds(1400, 900, 200, 100), &before), (1200, 800));
+        // Nothing changes for one that is partly outside.
+        let outside = bounds(-50, 900, 400, 200);
+        assert_eq!(origin(outside, &before), (-50, 900));
+        let moved = [monitor(1, bounds(1600, 100, 1600, 1000))];
+        assert_eq!(origin(outside, &moved), (1550, 1000));
+        // Its monitor is gone.
+        assert_eq!(origin(bounds(1600, 900, 200, 100), &now[1..]), (0, 1400));
+        assert_eq!(origin(bounds(1600, 900, 200, 100), &[]), (1600, 900));
+    }
 
     #[test]
     fn min_size_hint_is_in_device_pixels() {
