@@ -132,7 +132,15 @@ pub trait Underlay {
     fn draw(&mut self, frame: UnderlayFrame<'_>);
 }
 
-/// The frame that an [`Underlay`] is drawn into.
+/// Something that an app draws over the content of a window. See [`WgpuRenderer::set_overlay`].
+pub trait Overlay {
+    /// Records the passes that draw it into `target`, which holds the content of the window. Its
+    /// colors are premultiplied with alpha. After a device recovery the device is another one,
+    /// and everything that was created with the old one is invalid.
+    fn draw(&mut self, frame: UnderlayFrame<'_>);
+}
+
+/// The frame that an [`Underlay`] or an [`Overlay`] is drawn into.
 pub struct UnderlayFrame<'a> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
@@ -141,6 +149,13 @@ pub struct UnderlayFrame<'a> {
     /// The format of `target`. Its colors are stored as they are written, sRGB-encoded.
     pub format: wgpu::TextureFormat,
     pub size: Size<DevicePixels>,
+}
+
+/// What the app adds to one frame, and the format of the frame.
+struct AppLayers<'a> {
+    underlay: Option<&'a mut (dyn Underlay + 'static)>,
+    overlay: Option<&'a mut (dyn Overlay + 'static)>,
+    format: wgpu::TextureFormat,
 }
 
 /// The pipelines of one device, by surface format and premultiplied alpha. All its renderers
@@ -298,6 +313,7 @@ pub struct WgpuRenderer {
     last_surface_error: Option<String>,
     needs_redraw: bool,
     underlay: Option<Box<dyn Underlay>>,
+    overlay: Option<Box<dyn Overlay>>,
 }
 
 /// The format of a surface's textures, and the format GPUI draws into them with.
@@ -605,6 +621,7 @@ impl WgpuRenderer {
             last_surface_error: None,
             needs_redraw: false,
             underlay: None,
+            overlay: None,
         })
     }
 }
@@ -1180,6 +1197,11 @@ impl WgpuRenderer {
         self.underlay = underlay;
     }
 
+    /// Draws `overlay` over the content of the window from the next frame on, or nothing.
+    pub fn set_overlay(&mut self, overlay: Option<Box<dyn Overlay>>) {
+        self.overlay = overlay;
+    }
+
     /// The device and the queue that this renderer draws with. Returns `None` once GPU
     /// resources have been released by `destroy` or a pending device recovery.
     pub fn device(&self) -> Option<(&wgpu::Device, &wgpu::Queue)> {
@@ -1286,16 +1308,17 @@ impl WgpuRenderer {
             format: Some(format),
             ..Default::default()
         });
-        let underlay = self
-            .underlay
-            .as_deref_mut()
-            .map(|underlay| (underlay, format));
+        let layers = AppLayers {
+            underlay: self.underlay.as_deref_mut(),
+            overlay: self.overlay.as_deref_mut(),
+            format,
+        };
         if let Err(error) = core.render_frame(
             scene,
             &frame_view,
             size,
             wgpu::Color::TRANSPARENT,
-            underlay,
+            Some(layers),
             None,
         ) {
             log::error!("{error:#}");
@@ -1474,7 +1497,7 @@ impl WgpuRendererCore {
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        underlay: Option<(&mut (dyn Underlay + 'static), wgpu::TextureFormat)>,
+        layers: Option<AppLayers<'_>>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -1503,7 +1526,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color, underlay, queries)
+        self.record_frame(scene, target_view, size, clear_color, layers, queries)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1516,7 +1539,7 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        underlay: Option<(&mut (dyn Underlay + 'static), wgpu::TextureFormat)>,
+        layers: Option<AppLayers<'_>>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
@@ -1568,6 +1591,13 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
+        let (underlay, overlay) = match layers {
+            Some(layers) => (
+                layers.underlay.map(|underlay| (underlay, layers.format)),
+                layers.overlay.map(|overlay| (overlay, layers.format)),
+            ),
+            None => (None, None),
+        };
         let load = match underlay {
             Some((underlay, format)) => {
                 underlay.draw(UnderlayFrame {
@@ -1719,6 +1749,17 @@ impl WgpuRendererCore {
             if let Some(queries) = queries {
                 queries.pass_ending(&mut pass);
             }
+        }
+
+        if let Some((overlay, format)) = overlay {
+            overlay.draw(UnderlayFrame {
+                device: &self.resources().device,
+                queue: &self.resources().queue,
+                encoder: &mut encoder,
+                target: frame_view,
+                format,
+                size,
+            });
         }
 
         self.resources()
@@ -2402,7 +2443,7 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
-        let underlay = self.underlay.take();
+        let (underlay, overlay) = (self.underlay.take(), self.overlay.take());
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2414,6 +2455,7 @@ impl WgpuRenderer {
         )?;
         self.set_subpixel_layout(is_bgr);
         self.underlay = underlay;
+        self.overlay = overlay;
 
         log::info!("GPU recovery complete");
         Ok(())
