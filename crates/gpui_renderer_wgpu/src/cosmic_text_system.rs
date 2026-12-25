@@ -1257,7 +1257,8 @@ impl CosmicTextSystemState {
             &mut self.scratch,
             f32::from(font_size),
             None, // We do our own wrapping
-            cosmic_text::Wrap::None,
+            // Without a width nothing wraps. `Wrap::None` leaves out a number at the start of right-to-left text.
+            cosmic_text::Wrap::Word,
             Ellipsize::None,
             None,
             &mut layout_lines,
@@ -2177,6 +2178,27 @@ mod tests {
             assert_eq!(cluster.len(), 2);
             assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_layout_keeps_a_number_at_the_start() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+        ))])?;
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Hebrew".into()])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        let line = |text: &str| {
+            let len = text.len();
+            text_system.layout_line(text, gpui::px(16.), &[FontRun { len, font_id }])
+        };
+        let layout = line("10:30 של");
+        let mut glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        assert!(glyphs.any(|glyph| glyph.index == 0));
+        assert!(layout.width > line(" של").width);
         Ok(())
     }
 
